@@ -1,4 +1,5 @@
 *.org
+/.direnv
 .DS_Store
 /.styles
 /target
