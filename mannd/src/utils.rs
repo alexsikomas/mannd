@@ -7,10 +7,9 @@
 use std::{
     ffi::CStr,
     fmt::Write,
-    fs::{self, OpenOptions, Permissions, read_dir},
+    fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt, chown},
-    path::PathBuf,
+    path::{Component, PathBuf},
     str::FromStr,
 };
 
@@ -30,43 +29,49 @@ use tracing_error::ErrorLayer;
 use tracing_subscriber::{FmtSubscriber, layer::SubscriberExt};
 
 use crate::{
+    context,
     error::ManndError,
+    safe_fs::SafeDir,
     store::{NetworkInfo, NetworkSecurity},
 };
 
 const SYS_NET_PATH: &str = "/sys/class/net";
 const SYS_VIRT_PATH: &str = "/sys/devices/virtual";
 
-/// Logs to `path`, if dir doesn't exist makes it. Everything in the dir owned by `uid`.
+/// Opens a log file beneath the configured storage directory.
 pub fn setup_logging(path: PathBuf, max_log_level: Level, uid: u32) -> Result<(), ManndError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    let ctx = context();
+    let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, uid)?;
+    let relative = path
+        .strip_prefix(&ctx.storage)
+        .map_err(|_| ManndError::OperationFailed("Log path must be within storage".to_string()))?;
+    let parts: Vec<_> = relative.components().collect();
+    let Some(Component::Normal(name)) = parts.last() else {
+        return Err(ManndError::OperationFailed("Invalid log path".to_string()));
+    };
+    let name = name
+        .to_str()
+        .ok_or_else(|| ManndError::OperationFailed("Log path is not valid UTF-8".to_string()))?;
+    let mut parent = storage;
+    for component in &parts[..parts.len() - 1] {
+        let Component::Normal(name) = component else {
+            return Err(ManndError::OperationFailed("Invalid log path".to_string()));
+        };
+        let name = name.to_str().ok_or_else(|| {
+            ManndError::OperationFailed("Log path is not valid UTF-8".to_string())
+        })?;
+        parent = parent.ensure_user_subdir(name, uid)?;
     }
+    let log_file = parent.open_log_file(name, uid)?;
 
     let subscriber = FmtSubscriber::builder()
         .compact()
         .with_file(true)
-        .with_writer(
-            OpenOptions::new()
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .open(&path)?,
-        )
+        .with_writer(log_file)
         .with_max_level(max_log_level)
         .with_ansi(false)
         .with_line_number(true)
         .finish();
-
-    let parent = path
-        .parent()
-        .ok_or_else(|| ManndError::OperationFailed("Cannot get parent directory".to_string()))?;
-
-    chown(parent, Some(uid), None)?;
-    chown(&path, Some(uid), None)?;
-    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
 
     let subscriber = subscriber.with(ErrorLayer::default());
 
@@ -191,7 +196,7 @@ pub fn list_interfaces() -> Vec<String> {
     let virt_path = PathBuf::from(SYS_VIRT_PATH);
     let virt_path_comp: Vec<_> = virt_path.components().collect();
 
-    if let Ok(dir) = read_dir(SYS_NET_PATH) {
+    if let Ok(dir) = fs::read_dir(SYS_NET_PATH) {
         for entry in dir {
             if entry.is_err() {
                 continue;
