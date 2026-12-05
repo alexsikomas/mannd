@@ -1,12 +1,9 @@
-use crate::{context, error::ManndError, store::NetworkInfo, wireless::common::NetworkFlags};
-use serde::{Deserialize, Serialize};
-use std::{
-    cmp::Ordering,
-    fs::{self},
-    io::ErrorKind,
-    os::unix::fs::chown,
-    path::{Path, PathBuf},
+use crate::{
+    context, error::ManndError, safe_fs::SafeDir, store::NetworkInfo,
+    wireless::common::NetworkFlags,
 };
+use serde::{Deserialize, Serialize};
+use std::{cmp::Ordering, io::ErrorKind};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WifiConfig {
@@ -22,27 +19,27 @@ pub struct WifiConfig {
 
 impl WifiConfig {
     pub fn load_or_default() -> Result<Self, ManndError> {
-        let path = Self::path();
-        let uid = Some(context().uid);
+        const MAX_CONFIG_SIZE: usize = 1024 * 1024;
+        let ctx = context();
+        let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, ctx.uid)?;
 
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
+        let raw = match storage.read_to_string("wifi.conf", MAX_CONFIG_SIZE) {
+            Ok(raw) => raw,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                // likely already created but doesn't hurt to add
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                    chown(parent, uid, None)?;
+                let serial = ron::to_string(&Self::default())
+                    .map_err(|e| ManndError::InvalidPropertyFormat(e.to_string()))?;
+                match storage.create_user_file("wifi.conf", serial.as_bytes(), ctx.uid) {
+                    Ok(()) => return Ok(Self::default()),
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        storage.read_to_string("wifi.conf", MAX_CONFIG_SIZE)?
+                    }
+                    Err(e) => return Err(e.into()),
                 }
-                Self::write_default(&path)?;
-                chown(&path, uid, None)?;
-                return Ok(Self::default());
             }
-            Err(e) => return Err(ManndError::IoError(e)),
+            Err(e) => return Err(e.into()),
         };
 
         if raw.trim().is_empty() {
-            Self::write_default(&path)?;
-            chown(&path, uid, None)?;
             return Ok(Self::default());
         }
 
@@ -51,19 +48,6 @@ impl WifiConfig {
 
         config.validate()?;
         Ok(config)
-    }
-
-    fn write_default(path: &Path) -> Result<(), ManndError> {
-        let default_conf = Self::default();
-        let serial = ron::to_string(&default_conf)
-            .map_err(|e| ManndError::InvalidPropertyFormat(e.to_string()))?;
-
-        fs::write(path, serial)?;
-        Ok(())
-    }
-
-    fn path() -> PathBuf {
-        context().storage.join("wifi.conf")
     }
 
     fn validate(&self) -> Result<(), ManndError> {
