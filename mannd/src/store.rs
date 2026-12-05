@@ -470,4 +470,52 @@ mod tests {
         assert!(!state.wg_running);
         assert!(state.saved_networks.is_empty());
     }
+
+    #[test]
+    fn application_and_wpa_state_round_trip() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = ManndStore::init_from_db(Database::create(file.path()).unwrap());
+        let network = NetworkInfoBuilder::default()
+            .ssid("saved-network".to_string())
+            .security(NetworkSecurity::Wpa2 {
+                passphrase: "secret-passphrase".to_string(),
+            })
+            .build()
+            .unwrap();
+        let app_state = ApplicationState {
+            wg_running: true,
+            saved_networks: vec![network.clone()],
+        };
+        let wpa_state = WpaState {
+            active_interface_name: Some("wlan0".to_string()),
+        };
+
+        store.write_app_state(&app_state).unwrap();
+        store.write_wpa_state(&wpa_state).unwrap();
+
+        let loaded_app = store.get_app_state().unwrap();
+        assert!(loaded_app.wg_running);
+        assert_eq!(loaded_app.saved_networks, vec![network]);
+        assert_eq!(
+            store.get_wpa_state().unwrap().active_interface_name,
+            Some("wlan0".to_string())
+        );
+    }
+
+    #[test]
+    fn missing_database_state_uses_defaults() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let store = ManndStore::init_from_db(Database::create(file.path()).unwrap());
+
+        let app_state = store.get_app_state().unwrap();
+        assert!(!app_state.wg_running);
+        assert!(app_state.saved_networks.is_empty());
+        assert!(
+            store
+                .get_wpa_state()
+                .unwrap()
+                .active_interface_name
+                .is_none()
+        );
+    }
 }

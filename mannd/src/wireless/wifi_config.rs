@@ -224,3 +224,78 @@ pub enum BandType {
     Prefer2GHz,
     Restrict2GHz,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{NetworkInfoBuilder, NetworkSecurity};
+
+    fn network(ssid: &str, flags: NetworkFlags, signal_dbm: Option<i16>) -> NetworkInfo {
+        NetworkInfoBuilder::default()
+            .ssid(ssid.to_string())
+            .security(NetworkSecurity::Open)
+            .flags(flags)
+            .signal_dbm(signal_dbm)
+            .build()
+            .unwrap()
+    }
+
+    fn names(networks: &[NetworkInfo]) -> Vec<&str> {
+        networks
+            .iter()
+            .map(|network| network.ssid.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn signal_sort_groups_by_status_then_signal_then_name() {
+        let mut networks = vec![
+            network("saved", NetworkFlags::KNOWN, Some(-20)),
+            network("near-weak", NetworkFlags::NEARBY, Some(-80)),
+            network(
+                "known-near",
+                NetworkFlags::KNOWN | NetworkFlags::NEARBY,
+                Some(-82),
+            ),
+            network(
+                "connected",
+                NetworkFlags::CONNECTED | NetworkFlags::KNOWN | NetworkFlags::NEARBY,
+                Some(-90),
+            ),
+            network("near-strong", NetworkFlags::NEARBY, Some(-40)),
+            network("near-no-signal", NetworkFlags::NEARBY, None),
+            network("near-alpha", NetworkFlags::NEARBY, Some(-40)),
+        ];
+
+        WifiUiSort::SignalStrength.sort_networks(&mut networks);
+
+        assert_eq!(
+            names(&networks),
+            [
+                "connected",
+                "known-near",
+                "near-alpha",
+                "near-strong",
+                "near-weak",
+                "near-no-signal",
+                "saved",
+            ]
+        );
+    }
+
+    #[test]
+    fn name_sorts_are_case_insensitive_with_status_tiers_first() {
+        let mut networks = vec![
+            network("zebra", NetworkFlags::NEARBY, None),
+            network("alpha", NetworkFlags::NEARBY, None),
+            network("Known-Z", NetworkFlags::KNOWN | NetworkFlags::NEARBY, None),
+            network("Known-A", NetworkFlags::KNOWN | NetworkFlags::NEARBY, None),
+        ];
+
+        WifiUiSort::NameAsc.sort_networks(&mut networks);
+        assert_eq!(names(&networks), ["Known-A", "Known-Z", "alpha", "zebra"]);
+
+        WifiUiSort::NameDesc.sort_networks(&mut networks);
+        assert_eq!(names(&networks), ["Known-Z", "Known-A", "zebra", "alpha"]);
+    }
+}

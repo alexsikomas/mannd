@@ -338,3 +338,160 @@ pub fn wpa_bssid_to_string(bssid: Vec<u8>) -> String {
     }
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::NetworkInfoBuilder;
+
+    fn network(ssid: &str, security: NetworkSecurity) -> NetworkInfo {
+        NetworkInfoBuilder::default()
+            .ssid(ssid.to_string())
+            .security(security)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn validates_wpa2_and_transition_password_boundaries() {
+        for security in [
+            NetworkSecurity::Wpa2 {
+                passphrase: "a".repeat(8),
+            },
+            NetworkSecurity::Wpa2 {
+                passphrase: "a".repeat(63),
+            },
+            NetworkSecurity::Wpa3Transition {
+                password: "a".repeat(8),
+            },
+            NetworkSecurity::Wpa3Transition {
+                password: "a".repeat(63),
+            },
+        ] {
+            assert!(validate_security(&security).is_ok(), "{security:?}");
+        }
+
+        for security in [
+            NetworkSecurity::Wpa2 {
+                passphrase: "a".repeat(7),
+            },
+            NetworkSecurity::Wpa2 {
+                passphrase: "a".repeat(64),
+            },
+            NetworkSecurity::Wpa3Transition {
+                password: "a".repeat(7),
+            },
+            NetworkSecurity::Wpa3Transition {
+                password: "a".repeat(64),
+            },
+        ] {
+            assert!(matches!(
+                validate_security(&security),
+                Err(ManndError::PasswordLength)
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_non_ascii_wpa2_and_transition_passwords() {
+        for security in [
+            NetworkSecurity::Wpa2 {
+                passphrase: "pässword".to_string(),
+            },
+            NetworkSecurity::Wpa3Transition {
+                password: "pässword".to_string(),
+            },
+        ] {
+            assert!(matches!(
+                validate_security(&security),
+                Err(ManndError::InvalidPropertyFormat(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn validates_hex_psks_and_security_types() {
+        assert!(
+            validate_security(&NetworkSecurity::Wpa2Hex {
+                psk_hex: "aB12".repeat(16),
+            })
+            .is_ok()
+        );
+        assert!(validate_security(&NetworkSecurity::Open).is_ok());
+        assert!(validate_security(&NetworkSecurity::Owe).is_ok());
+        assert!(
+            validate_security(&NetworkSecurity::Wpa3Sae {
+                password: "passphrase".to_string(),
+                pwe: None,
+            })
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_security(&NetworkSecurity::Wpa3Sae {
+                password: String::new(),
+                pwe: None,
+            }),
+            Err(ManndError::InvalidPropertyFormat(_))
+        ));
+
+        for psk_hex in ["a".repeat(63), "g".repeat(64)] {
+            assert!(matches!(
+                validate_security(&NetworkSecurity::Wpa2Hex { psk_hex }),
+                Err(ManndError::InvalidPropertyFormat(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn validates_network_bssid_and_blacklist_entries() {
+        let valid = NetworkInfoBuilder::default()
+            .ssid("home".to_string())
+            .security(NetworkSecurity::Open)
+            .bssid(Some("00:11:22:33:44:55".to_string()))
+            .bssid_blacklist(vec!["AA:BB:CC:DD:EE:FF".to_string()])
+            .build()
+            .unwrap();
+        assert!(validate_network(&valid).is_ok());
+
+        let invalid_bssid = NetworkInfoBuilder::default()
+            .ssid("home".to_string())
+            .security(NetworkSecurity::Open)
+            .bssid(Some("not-a-mac".to_string()))
+            .build()
+            .unwrap();
+        assert!(matches!(
+            validate_network(&invalid_bssid),
+            Err(ManndError::InvalidPropertyFormat(_))
+        ));
+
+        let invalid_blacklist = NetworkInfoBuilder::default()
+            .ssid("home".to_string())
+            .security(NetworkSecurity::Open)
+            .bssid_blacklist(vec!["also-not-a-mac".to_string()])
+            .build()
+            .unwrap();
+        assert!(matches!(
+            validate_network(&invalid_blacklist),
+            Err(ManndError::InvalidPropertyFormat(_))
+        ));
+    }
+
+    #[test]
+    fn validates_ssids_and_mac_addresses() {
+        assert!(validate_network(&network("home", NetworkSecurity::Open)).is_ok());
+        assert!(matches!(
+            validate_network(&network("  \t", NetworkSecurity::Open)),
+            Err(ManndError::InvalidPropertyFormat(_))
+        ));
+
+        for mac in ["00:11:22:33:44:aa", "AA:BB:CC:DD:EE:FF"] {
+            assert!(validate_mac_addr(mac, "bssid").is_ok());
+        }
+        for mac in ["00:11:22:33:44", "00:11:22:33:44:gg", "0011:22:33:44:55"] {
+            assert!(matches!(
+                validate_mac_addr(mac, "bssid"),
+                Err(ManndError::InvalidPropertyFormat(_))
+            ));
+        }
+    }
+}

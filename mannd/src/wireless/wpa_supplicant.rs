@@ -740,3 +740,147 @@ impl WpaInterface {
         matches!(self, Self::Managed(_))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Ghz, NetworkInfoBuilder};
+
+    fn key_mgmt(values: &[&str]) -> HashMap<String, OwnedVariant> {
+        HashMap::from([(
+            "KeyMgmt".to_string(),
+            Variant::new(
+                values
+                    .iter()
+                    .map(|value| (*value).to_string())
+                    .collect::<Vec<_>>(),
+            )
+            .try_to_owned()
+            .unwrap(),
+        )])
+    }
+
+    fn network(ssid: &str, security: NetworkSecurity) -> NetworkInfo {
+        NetworkInfoBuilder::default()
+            .ssid(ssid.to_string())
+            .security(security)
+            .build()
+            .unwrap()
+    }
+
+    fn string_property<'a>(properties: &'a HashMap<String, OwnedVariant>, name: &str) -> &'a str {
+        properties[name].downcast_ref::<&str>().unwrap()
+    }
+
+    #[test]
+    fn maps_wpa_key_management_to_security_types() {
+        let cases = [
+            (vec![], NetworkSecurity::Open),
+            (
+                vec!["WPA2-PSK"],
+                NetworkSecurity::Wpa2 {
+                    passphrase: String::new(),
+                },
+            ),
+            (
+                vec!["SAE"],
+                NetworkSecurity::Wpa3Sae {
+                    password: String::new(),
+                    pwe: None,
+                },
+            ),
+            (
+                vec!["WPA-PSK", "SAE"],
+                NetworkSecurity::Wpa3Transition {
+                    password: String::new(),
+                },
+            ),
+            (vec!["OWE"], NetworkSecurity::Owe),
+            // OWE takes precedence if a daemon reports multiple key-management modes.
+            (vec!["SAE", "PSK", "OWE"], NetworkSecurity::Owe),
+        ];
+
+        for (key_mgmt_values, expected) in cases {
+            assert_eq!(
+                WpaSupplicant::get_security(&key_mgmt(&key_mgmt_values)),
+                expected,
+                "key management: {key_mgmt_values:?}"
+            );
+        }
+
+        let malformed = HashMap::from([(
+            "KeyMgmt".to_string(),
+            Variant::new(42_i32).try_to_owned().unwrap(),
+        )]);
+        assert_eq!(
+            WpaSupplicant::get_security(&malformed),
+            NetworkSecurity::Open
+        );
+    }
+
+    #[test]
+    fn builds_wpa_network_properties_for_security_and_options() {
+        let open =
+            WpaSupplicant::build_add_network_body(&network("open-net", NetworkSecurity::Open))
+                .unwrap();
+        assert_eq!(string_property(&open, "ssid"), "open-net");
+        assert_eq!(string_property(&open, "key_mgmt"), "NONE");
+        assert!(!open.contains_key("psk"));
+
+        let hidden = NetworkInfoBuilder::default()
+            .ssid("hidden-net".to_string())
+            .security(NetworkSecurity::Open)
+            .hidden(true)
+            .pref_ghz(Some(Ghz::Five))
+            .build()
+            .unwrap();
+        let hidden = WpaSupplicant::build_add_network_body(&hidden).unwrap();
+        assert_eq!(hidden["scan_ssid"].downcast_ref::<i32>().unwrap(), 1);
+        assert_eq!(
+            string_property(&hidden, "freq_list"),
+            "5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700 5720 5745 5765 5785 5805 5825"
+        );
+
+        let wpa2 = WpaSupplicant::build_add_network_body(&network(
+            "wpa2-net",
+            NetworkSecurity::Wpa2 {
+                passphrase: "passphrase".to_string(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(string_property(&wpa2, "psk"), "passphrase");
+
+        let wpa2_hex = WpaSupplicant::build_add_network_body(&network(
+            "wpa2-hex",
+            NetworkSecurity::Wpa2Hex {
+                psk_hex: "a".repeat(64),
+            },
+        ))
+        .unwrap();
+        assert_eq!(string_property(&wpa2_hex, "psk"), "a".repeat(64));
+
+        let wpa3 = WpaSupplicant::build_add_network_body(&network(
+            "wpa3-net",
+            NetworkSecurity::Wpa3Sae {
+                password: "sae-password".to_string(),
+                pwe: None,
+            },
+        ))
+        .unwrap();
+        assert_eq!(string_property(&wpa3, "key_mgmt"), "SAE");
+        assert_eq!(string_property(&wpa3, "sae_password"), "sae-password");
+
+        let transition = WpaSupplicant::build_add_network_body(&network(
+            "transition-net",
+            NetworkSecurity::Wpa3Transition {
+                password: "transition-password".to_string(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(string_property(&transition, "psk"), "transition-password");
+
+        let owe = WpaSupplicant::build_add_network_body(&network("owe-net", NetworkSecurity::Owe))
+            .unwrap();
+        assert_eq!(string_property(&owe, "key_mgmt"), "OWE");
+    }
+}
