@@ -76,15 +76,29 @@ mannd() {
         return 1
     fi
 
-    echo "Setting capabilities..."
+    (
+        test_dir=$(mktemp -d "${HOME%/}/.mannd-test.XXXXXX") || {
+            echo "Error: Could not create a private test directory."
+            exit 1
+        }
+        trap 'rm -rf -- "$test_dir"' EXIT
+        chmod 700 "$test_dir"
+        test_bin="$test_dir/$(basename "$LIB_TEST_BIN")"
 
-    if ! sudo setcap cap_net_admin,cap_dac_override=ep "$LIB_TEST_BIN"; then
-        echo "Error: Failed to set capabilities. Make sure you have sudo privileges."
-        return 1
-    fi
+        if ! cp -- "$LIB_TEST_BIN" "$test_bin" || ! chmod 700 "$test_bin"; then
+            echo "Error: Could not prepare a private test executable."
+            exit 1
+        fi
 
-    echo "Running tests..."
-    "$LIB_TEST_BIN" --nocapture
+        echo "Setting capabilities..."
+        if ! sudo setcap cap_net_admin,cap_dac_override=ep "$test_bin"; then
+            echo "Error: Failed to set capabilities. Make sure you have sudo privileges."
+            exit 1
+        fi
+
+        echo "Running tests..."
+        "$test_bin" --nocapture
+    )
 }
 
 startup() {
