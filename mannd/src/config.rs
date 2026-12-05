@@ -1,7 +1,11 @@
 use serde::Deserialize;
-use std::{collections::HashMap, fs, io::ErrorKind, os::unix::fs::chown, path::Path};
+use std::{
+    collections::HashMap,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
-use crate::error::ManndError;
+use crate::{error::ManndError, safe_fs::SafeDir};
 
 /// Location of the configuration directory relative to the home directory
 pub const CONFIG_DIR: &str = ".config/mannd";
@@ -50,43 +54,85 @@ pub struct ThemePalette {
 impl AppConfig {
     /// Loads `settings.conf` from the configuration directory under `home`.
     ///
-    /// A missing file is created from the defaults shipped in the binary and
-    /// handed to `uid`. A malformed file is an error rather than a silent
-    /// fallback, so a typo cannot quietly reset the theme and keybinds.
+    /// Loads settings without letting the root daemon create files for the user.
     pub fn load(home: &Path, uid: u32) -> Result<Self, ManndError> {
-        let dir = home.join(CONFIG_DIR);
-        let path = dir.join("settings.conf");
-
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                fs::create_dir_all(&dir)?;
-                fs::write(&path, DEFAULT_SETTINGS)?;
-                chown(&dir, Some(uid), None)?;
-                chown(&path, Some(uid), None)?;
-                DEFAULT_SETTINGS.to_owned()
-            }
-            Err(e) => return Err(e.into()),
-        };
-
+        let raw = load_raw_settings(home, uid)?;
+        let path = home.join(CONFIG_DIR).join("settings.conf");
         let mut conf: Self = ron::from_str(&raw)
             .map_err(|e| ManndError::InvalidPropertyFormat(format!("{}: {e}", path.display())))?;
-
-        // only ${HOME} is expanded for now
-        if let Some(rest) = conf.storage.path.strip_prefix("${HOME}") {
-            let home = home.to_str().ok_or_else(|| {
-                ManndError::OperationFailed("HOME path is not valid UTF-8".into())
-            })?;
-            conf.storage.path = format!("{home}{rest}");
-        }
-        conf.storage.path.push_str("/mannd");
+        conf.storage.path = resolve_storage_path(home, &conf.storage.path)?
+            .to_string_lossy()
+            .into_owned();
         Ok(conf)
     }
+}
+
+fn load_raw_settings(home: &Path, uid: u32) -> Result<String, ManndError> {
+    const MAX_CONFIG_SIZE: usize = 1024 * 1024;
+    let home_dir = SafeDir::open_home(home, uid)?;
+    let running_as_user = unsafe { libc::geteuid() } == uid;
+    let config_dir = if running_as_user {
+        Some(home_dir.ensure_relative(Path::new(CONFIG_DIR), uid)?)
+    } else {
+        match home_dir.open_relative(Path::new(CONFIG_DIR)) {
+            Ok(dir) => Some(dir),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let Some(dir) = config_dir else {
+        return Ok(DEFAULT_SETTINGS.to_owned());
+    };
+
+    match dir.read_to_string("settings.conf", MAX_CONFIG_SIZE) {
+        Ok(raw) => Ok(raw),
+        Err(e) if e.kind() == ErrorKind::NotFound && !running_as_user => {
+            Ok(DEFAULT_SETTINGS.to_owned())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            match dir.create_user_file("settings.conf", DEFAULT_SETTINGS.as_bytes(), uid) {
+                Ok(()) => Ok(DEFAULT_SETTINGS.to_owned()),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    Ok(dir.read_to_string("settings.conf", MAX_CONFIG_SIZE)?)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn resolve_storage_path(home: &Path, configured: &str) -> Result<PathBuf, ManndError> {
+    let invalid =
+        || ManndError::OperationFailed("Storage path must be within the user's home".into());
+    if configured.is_empty() || configured.as_bytes().contains(&0) || !home.is_absolute() {
+        return Err(invalid());
+    }
+
+    let candidate = if let Some(rest) = configured.strip_prefix("${HOME}") {
+        if !rest.is_empty() && !rest.starts_with('/') {
+            return Err(invalid());
+        }
+        home.join(rest.trim_start_matches('/'))
+    } else {
+        PathBuf::from(configured)
+    };
+    if !candidate.is_absolute()
+        || !candidate.starts_with(home)
+        || candidate
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(invalid());
+    }
+
+    Ok(candidate.join("mannd"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn uid() -> u32 {
         unsafe { libc::geteuid() }
