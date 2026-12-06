@@ -25,7 +25,7 @@ use redb::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs,
+    fmt, fs,
     io::{self, ErrorKind},
 };
 use tracing::instrument;
@@ -133,13 +133,12 @@ const APPLICATION_TABLE: TableDefinition<String, &[u8]> = TableDefinition::new("
 
 /// All state here is taken from the last
 /// time the app was run
-#[derive(Debug, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ApplicationState {
     pub wg_running: bool,
     /// Networks that have been connected to
     #[serde(default)]
-    pub saved_networks: Vec<NetworkInfo>,
+    pub saved_networks: Vec<NetworkProfile>,
 }
 
 
@@ -351,34 +350,166 @@ impl ManndStore {
     }
 }
 
-#[derive(Builder, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NetworkInfo {
+/// Redacted credential wrapper. Intentionally omits equality and `Display`
+/// so secrets cannot leak into logs or affect network matching.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum SecurityKind {
+    Open,
+    Owe,
+    Wpa2,
+    Wpa3Sae,
+    Wpa3Transition,
+    Enterprise,
+    Unsupported,
+}
+
+impl SecurityKind {
+    #[must_use]
+    pub const fn is_supported(self) -> bool {
+        matches!(
+            self,
+            Self::Open | Self::Owe | Self::Wpa2 | Self::Wpa3Sae | Self::Wpa3Transition
+        )
+    }
+
+    #[must_use]
+    pub const fn key_string(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Owe => "owe",
+            Self::Wpa2 => "wpa2",
+            Self::Wpa3Sae | Self::Wpa3Transition => "wpa3",
+            Self::Enterprise => "enterprise",
+            Self::Unsupported => "unsupported",
+        }
+    }
+}
+
+impl fmt::Display for SecurityKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.key_string())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum WifiCredentials {
+    #[default]
+    None,
+    Passphrase(Secret),
+    PskHex(Secret),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct NetworkId {
     pub ssid: String,
-    #[builder(default = "false")]
-    pub hidden: bool,
-    pub security: NetworkSecurity,
+    pub security: SecurityKind,
+    /// Set only when explicitly pinned to an AP, normalized lowercase.
+    pub pinned_bssid: Option<String>,
+}
 
-    #[builder(default = "true")]
-    pub autoconnect: bool,
-    #[builder(default = "0")]
-    pub priority: i32,
-    #[builder(default = "None")]
-    pub bssid: Option<String>,
-    #[builder(default = "vec![]")]
-    pub bssid_blacklist: Vec<String>,
-    #[builder(default = "None")]
-    pub signal_dbm: Option<i16>,
+impl NetworkId {
+    #[must_use]
+    pub fn new(ssid: impl Into<String>, security: SecurityKind) -> Self {
+        Self {
+            ssid: ssid.into(),
+            security,
+            pinned_bssid: None,
+        }
+    }
 
-    #[builder(default = "None")]
-    pub mac_randomization: Option<MacRandomization>,
-    #[builder(default = "None")]
-    pub pmf: Option<PmfMode>,
-    #[builder(default = "None")]
-    pub wpa_policy_override: Option<WpaNetworkPolicyOverride>,
-    #[builder(default = "NetworkFlags::empty()")]
+    #[must_use]
+    pub fn with_pinned_bssid(mut self, bssid: Option<String>) -> Self {
+        self.pinned_bssid = bssid.map(|b| b.trim().to_ascii_lowercase());
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkSummary {
+    pub id: NetworkId,
     pub flags: NetworkFlags,
-    #[builder(default = "None")]
+    pub signal_dbm: Option<i16>,
+    /// Best or current AP BSSID seen in scan; informational, not a pin.
+    pub seen_bssid: Option<String>,
+    pub freq_mhz: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NetworkOptions {
+    pub hidden: bool,
+    pub autoconnect: bool,
+    pub priority: i32,
+    pub bssid_blacklist: Vec<String>,
+    pub mac_randomization: Option<MacRandomization>,
+    pub pmf: Option<PmfMode>,
+    pub sae_pwe: Option<SaePwe>,
     pub pref_ghz: Option<Ghz>,
+    pub wpa_policy_override: Option<WpaNetworkPolicyOverride>,
+}
+
+impl Default for NetworkOptions {
+    fn default() -> Self {
+        Self {
+            hidden: false,
+            autoconnect: true,
+            priority: 0,
+            bssid_blacklist: Vec::new(),
+            mac_randomization: None,
+            pmf: None,
+            sae_pwe: None,
+            pref_ghz: None,
+            wpa_policy_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkProfile {
+    pub id: NetworkId,
+    pub credentials: WifiCredentials,
+    pub options: NetworkOptions,
+}
+
+impl NetworkProfile {
+    #[must_use]
+    pub const fn new(
+        id: NetworkId,
+        credentials: WifiCredentials,
+        options: NetworkOptions,
+    ) -> Self {
+        Self {
+            id,
+            credentials,
+            options,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -434,38 +565,6 @@ pub enum PmfMode {
     Disabled, // pmf=0
     Optional, // pmf=1 (WPA2)
     Required, // pmf=2 (WPA3)
-}
-
-// Eap later
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum NetworkSecurity {
-    Open,
-    Owe,
-    Wpa2 {
-        passphrase: String,
-    },
-    Wpa2Hex {
-        psk_hex: String,
-    },
-    Wpa3Sae {
-        password: String,
-        pwe: Option<SaePwe>,
-    },
-    Wpa3Transition {
-        password: String,
-    },
-}
-
-impl NetworkSecurity {
-    #[must_use]
-    pub const fn key_string(&self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Owe => "owe",
-            Self::Wpa2 { .. } | Self::Wpa2Hex { .. } => "wpa2",
-            Self::Wpa3Sae { .. } | Self::Wpa3Transition { .. } => "wpa3",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -530,16 +629,14 @@ mod tests {
     fn application_and_wpa_state_round_trip() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let store = ManndStore::init_from_db(Database::create(file.path()).unwrap());
-        let network = NetworkInfoBuilder::default()
-            .ssid("saved-network".to_string())
-            .security(NetworkSecurity::Wpa2 {
-                passphrase: "secret-passphrase".to_string(),
-            })
-            .build()
-            .unwrap();
+        let profile = NetworkProfile::new(
+            NetworkId::new("saved-network", SecurityKind::Wpa2),
+            WifiCredentials::Passphrase(Secret::new("secret-passphrase")),
+            NetworkOptions::default(),
+        );
         let app_state = ApplicationState {
             wg_running: true,
-            saved_networks: vec![network.clone()],
+            saved_networks: vec![profile.clone()],
         };
         let wpa_state = WpaState {
             active_interface_name: Some("wlan0".to_string()),
@@ -550,11 +647,29 @@ mod tests {
 
         let loaded_app = store.get_app_state().unwrap();
         assert!(loaded_app.wg_running);
-        assert_eq!(loaded_app.saved_networks, vec![network]);
+        assert_eq!(loaded_app.saved_networks.len(), 1);
+        assert_eq!(loaded_app.saved_networks[0].id, profile.id);
+        assert_eq!(loaded_app.saved_networks[0].options, profile.options);
+        match &loaded_app.saved_networks[0].credentials {
+            WifiCredentials::Passphrase(secret) => assert_eq!(secret.expose(), "secret-passphrase"),
+            other => panic!("unexpected credentials: {other:?}"),
+        }
         assert_eq!(
             store.get_wpa_state().unwrap().active_interface_name,
             Some("wlan0".to_string())
         );
+    }
+
+    #[test]
+    fn debug_formatting_redacts_secrets() {
+        let profile = NetworkProfile::new(
+            NetworkId::new("home", SecurityKind::Wpa2),
+            WifiCredentials::Passphrase(Secret::new("super-secret-value")),
+            NetworkOptions::default(),
+        );
+        let formatted = format!("{profile:?}");
+        assert!(!formatted.contains("super-secret-value"));
+        assert!(formatted.contains("[REDACTED]"));
     }
 
     #[test]

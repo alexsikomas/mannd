@@ -32,7 +32,7 @@ use crate::{
     context,
     error::ManndError,
     safe_fs::SafeDir,
-    store::{NetworkInfo, NetworkSecurity},
+    store::{NetworkProfile, SecurityKind, WifiCredentials},
 };
 
 const SYS_NET_PATH: &str = "/sys/class/net";
@@ -86,6 +86,7 @@ pub fn setup_logging(path: PathBuf, max_log_level: Level, uid: u32) -> Result<()
     }
 }
 
+#[must_use]
 pub fn ssid_to_hex(ssid: &str) -> String {
     let bytes = ssid.as_bytes();
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -191,6 +192,7 @@ pub async fn get_index(interface: &'static str) -> Result<u32, ManndError> {
     Ok(index)
 }
 
+#[must_use]
 pub fn list_interfaces() -> Vec<String> {
     let mut res: Vec<String> = vec![];
     let virt_path = PathBuf::from(SYS_VIRT_PATH);
@@ -230,6 +232,7 @@ pub fn str_to_ip(inp: &str) -> Result<IpAddr, ManndError> {
     }
 }
 
+#[must_use]
 pub fn format_mac_address(mac: &[u8]) -> String {
     if mac.is_empty() {
         return "N/A".to_string();
@@ -240,54 +243,52 @@ pub fn format_mac_address(mac: &[u8]) -> String {
         .join(":")
 }
 
-pub fn validate_network(network: &NetworkInfo) -> Result<(), ManndError> {
-    if network.ssid.trim().is_empty() {
+pub fn validate_profile(profile: &NetworkProfile) -> Result<(), ManndError> {
+    if profile.id.ssid.trim().is_empty() {
         return Err(ManndError::InvalidPropertyFormat(
             "SSID cannot be empty".to_string(),
         ));
     }
 
-    if let Some(bssid) = &network.bssid {
+    if let Some(bssid) = &profile.id.pinned_bssid {
         validate_mac_addr(bssid, "bssid")?;
     }
 
-    for entry in &network.bssid_blacklist {
+    for entry in &profile.options.bssid_blacklist {
         validate_mac_addr(entry, "bssid_blacklist")?;
     }
 
-    // if let Some(bssid) = &network.bssid {
-    //     if network
-    //         .bssid_blacklist
-    //         .iter()
-    //         .any(|x| x.eq_ignore_ascii_case(bssid))
-    //     {
-    //         return Err(ManndError::InvalidPropertyFormat(
-    //             "bssid cannot also exist in bssid_blacklist".to_string(),
-    //         ));
-    //     }
-    // }
-    // Security credentials
-    validate_security(&network.security)
+    validate_credentials(profile.id.security, &profile.credentials)
 }
 
-pub fn validate_security(security: &NetworkSecurity) -> Result<(), ManndError> {
-    match security {
-        NetworkSecurity::Open | NetworkSecurity::Owe => Ok(()),
-        NetworkSecurity::Wpa2 { passphrase } => {
-            let len = passphrase.as_bytes().len();
+pub fn validate_credentials(
+    security: SecurityKind,
+    credentials: &WifiCredentials,
+) -> Result<(), ManndError> {
+    match (security, credentials) {
+        (SecurityKind::Enterprise | SecurityKind::Unsupported, _) => {
+            Err(ManndError::UnsupportedSecurity(security))
+        }
+        (SecurityKind::Open | SecurityKind::Owe, WifiCredentials::None) => Ok(()),
+        (SecurityKind::Open | SecurityKind::Owe, _) => Err(ManndError::InvalidPropertyFormat(
+            "Open/OWE networks do not take credentials".to_string(),
+        )),
+        (SecurityKind::Wpa2, WifiCredentials::Passphrase(passphrase)) => {
+            let pass = passphrase.expose();
+            let len = pass.len();
             if !(8..=63).contains(&len) {
                 return Err(ManndError::PasswordLength);
             }
-            if !passphrase.is_ascii() {
+            if !pass.is_ascii() {
                 return Err(ManndError::InvalidPropertyFormat(
                     "WPA2 passphrase must be ASCII (8-63 chars)".to_string(),
                 ));
             }
             Ok(())
         }
-        NetworkSecurity::Wpa2Hex { psk_hex } => {
-            let ok =
-                psk_hex.len() == 64 && psk_hex.as_bytes().iter().all(|b| b.is_ascii_hexdigit());
+        (SecurityKind::Wpa2, WifiCredentials::PskHex(psk_hex)) => {
+            let hex = psk_hex.expose();
+            let ok = hex.len() == 64 && hex.as_bytes().iter().all(u8::is_ascii_hexdigit);
             if !ok {
                 return Err(ManndError::InvalidPropertyFormat(
                     "WPA2 hex PSK must be exactly 64 hex characters".to_string(),
@@ -295,7 +296,7 @@ pub fn validate_security(security: &NetworkSecurity) -> Result<(), ManndError> {
             }
             Ok(())
         }
-        NetworkSecurity::Wpa3Sae { password, .. } => {
+        (SecurityKind::Wpa3Sae, WifiCredentials::Passphrase(password)) => {
             if password.is_empty() {
                 return Err(ManndError::InvalidPropertyFormat(
                     "WPA3 SAE password cannot be empty".to_string(),
@@ -303,18 +304,25 @@ pub fn validate_security(security: &NetworkSecurity) -> Result<(), ManndError> {
             }
             Ok(())
         }
-        NetworkSecurity::Wpa3Transition { password } => {
-            let len = password.as_bytes().len();
+        (SecurityKind::Wpa3Transition, WifiCredentials::Passphrase(password)) => {
+            let pass = password.expose();
+            let len = pass.len();
             if !(8..=63).contains(&len) {
                 return Err(ManndError::PasswordLength);
             }
-            if !password.is_ascii() {
+            if !pass.is_ascii() {
                 return Err(ManndError::InvalidPropertyFormat(
                     "WPA3 transition password must be ASCII (8-63 chars)".to_string(),
                 ));
             }
             Ok(())
         }
+        (_, WifiCredentials::None) => Err(ManndError::InvalidPropertyFormat(
+            "Password is required for this security type".to_string(),
+        )),
+        (_, WifiCredentials::PskHex(_)) => Err(ManndError::InvalidPropertyFormat(
+            "Hex PSK is only valid for WPA2 networks".to_string(),
+        )),
     }
 }
 
@@ -323,7 +331,7 @@ pub fn validate_mac_addr(value: &str, field: &str) -> Result<(), ManndError> {
     let ok = parts.len() == 6
         && parts
             .iter()
-            .all(|p| p.len() == 2 && p.as_bytes().iter().all(|b| b.is_ascii_hexdigit()));
+            .all(|p| p.len() == 2 && p.as_bytes().iter().all(u8::is_ascii_hexdigit));
     if ok {
         Ok(())
     } else {
@@ -333,13 +341,14 @@ pub fn validate_mac_addr(value: &str, field: &str) -> Result<(), ManndError> {
     }
 }
 
+#[must_use]
 pub fn wpa_bssid_to_string(bssid: Vec<u8>) -> String {
     let mut s = String::with_capacity(17); // 12 hex + 5 colons
     for (i, &byte) in bssid.iter().enumerate() {
         if i > 0 {
             s.push(':');
         }
-        write!(&mut s, "{:02x}", byte).unwrap();
+        write!(&mut s, "{byte:02x}").unwrap();
     }
     s
 }
@@ -347,51 +356,37 @@ pub fn wpa_bssid_to_string(bssid: Vec<u8>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::NetworkInfoBuilder;
+    use crate::store::{NetworkId, NetworkOptions, Secret};
 
-    fn network(ssid: &str, security: NetworkSecurity) -> NetworkInfo {
-        NetworkInfoBuilder::default()
-            .ssid(ssid.to_string())
-            .security(security)
-            .build()
-            .unwrap()
+    fn profile(ssid: &str, security: SecurityKind, credentials: WifiCredentials) -> NetworkProfile {
+        NetworkProfile::new(
+            NetworkId::new(ssid, security),
+            credentials,
+            NetworkOptions::default(),
+        )
     }
 
     #[test]
     fn validates_wpa2_and_transition_password_boundaries() {
-        for security in [
-            NetworkSecurity::Wpa2 {
-                passphrase: "a".repeat(8),
-            },
-            NetworkSecurity::Wpa2 {
-                passphrase: "a".repeat(63),
-            },
-            NetworkSecurity::Wpa3Transition {
-                password: "a".repeat(8),
-            },
-            NetworkSecurity::Wpa3Transition {
-                password: "a".repeat(63),
-            },
+        for (security, pass) in [
+            (SecurityKind::Wpa2, "a".repeat(8)),
+            (SecurityKind::Wpa2, "a".repeat(63)),
+            (SecurityKind::Wpa3Transition, "a".repeat(8)),
+            (SecurityKind::Wpa3Transition, "a".repeat(63)),
         ] {
-            assert!(validate_security(&security).is_ok(), "{security:?}");
+            let creds = WifiCredentials::Passphrase(Secret::new(pass));
+            assert!(validate_credentials(security, &creds).is_ok(), "{security:?}");
         }
 
-        for security in [
-            NetworkSecurity::Wpa2 {
-                passphrase: "a".repeat(7),
-            },
-            NetworkSecurity::Wpa2 {
-                passphrase: "a".repeat(64),
-            },
-            NetworkSecurity::Wpa3Transition {
-                password: "a".repeat(7),
-            },
-            NetworkSecurity::Wpa3Transition {
-                password: "a".repeat(64),
-            },
+        for (security, pass) in [
+            (SecurityKind::Wpa2, "a".repeat(7)),
+            (SecurityKind::Wpa2, "a".repeat(64)),
+            (SecurityKind::Wpa3Transition, "a".repeat(7)),
+            (SecurityKind::Wpa3Transition, "a".repeat(64)),
         ] {
+            let creds = WifiCredentials::Passphrase(Secret::new(pass));
             assert!(matches!(
-                validate_security(&security),
+                validate_credentials(security, &creds),
                 Err(ManndError::PasswordLength)
             ));
         }
@@ -399,16 +394,10 @@ mod tests {
 
     #[test]
     fn rejects_non_ascii_wpa2_and_transition_passwords() {
-        for security in [
-            NetworkSecurity::Wpa2 {
-                passphrase: "pässword".to_string(),
-            },
-            NetworkSecurity::Wpa3Transition {
-                password: "pässword".to_string(),
-            },
-        ] {
+        for security in [SecurityKind::Wpa2, SecurityKind::Wpa3Transition] {
+            let creds = WifiCredentials::Passphrase(Secret::new("pässword"));
             assert!(matches!(
-                validate_security(&security),
+                validate_credentials(security, &creds),
                 Err(ManndError::InvalidPropertyFormat(_))
             ));
         }
@@ -417,75 +406,78 @@ mod tests {
     #[test]
     fn validates_hex_psks_and_security_types() {
         assert!(
-            validate_security(&NetworkSecurity::Wpa2Hex {
-                psk_hex: "aB12".repeat(16),
-            })
+            validate_credentials(
+                SecurityKind::Wpa2,
+                &WifiCredentials::PskHex(Secret::new("aB12".repeat(16)))
+            )
             .is_ok()
         );
-        assert!(validate_security(&NetworkSecurity::Open).is_ok());
-        assert!(validate_security(&NetworkSecurity::Owe).is_ok());
+        assert!(validate_credentials(SecurityKind::Open, &WifiCredentials::None).is_ok());
+        assert!(validate_credentials(SecurityKind::Owe, &WifiCredentials::None).is_ok());
         assert!(
-            validate_security(&NetworkSecurity::Wpa3Sae {
-                password: "passphrase".to_string(),
-                pwe: None,
-            })
+            validate_credentials(
+                SecurityKind::Wpa3Sae,
+                &WifiCredentials::Passphrase(Secret::new("passphrase"))
+            )
             .is_ok()
         );
         assert!(matches!(
-            validate_security(&NetworkSecurity::Wpa3Sae {
-                password: String::new(),
-                pwe: None,
-            }),
+            validate_credentials(
+                SecurityKind::Wpa3Sae,
+                &WifiCredentials::Passphrase(Secret::new(""))
+            ),
             Err(ManndError::InvalidPropertyFormat(_))
         ));
 
         for psk_hex in ["a".repeat(63), "g".repeat(64)] {
             assert!(matches!(
-                validate_security(&NetworkSecurity::Wpa2Hex { psk_hex }),
+                validate_credentials(
+                    SecurityKind::Wpa2,
+                    &WifiCredentials::PskHex(Secret::new(psk_hex))
+                ),
                 Err(ManndError::InvalidPropertyFormat(_))
+            ));
+        }
+
+        for unsupported in [SecurityKind::Enterprise, SecurityKind::Unsupported] {
+            assert!(matches!(
+                validate_credentials(unsupported, &WifiCredentials::None),
+                Err(ManndError::UnsupportedSecurity(_))
             ));
         }
     }
 
     #[test]
     fn validates_network_bssid_and_blacklist_entries() {
-        let valid = NetworkInfoBuilder::default()
-            .ssid("home".to_string())
-            .security(NetworkSecurity::Open)
-            .bssid(Some("00:11:22:33:44:55".to_string()))
-            .bssid_blacklist(vec!["AA:BB:CC:DD:EE:FF".to_string()])
-            .build()
-            .unwrap();
-        assert!(validate_network(&valid).is_ok());
+        let mut valid = profile("home", SecurityKind::Open, WifiCredentials::None);
+        valid.id = valid
+            .id
+            .with_pinned_bssid(Some("00:11:22:33:44:55".to_string()));
+        valid.options.bssid_blacklist = vec!["AA:BB:CC:DD:EE:FF".to_string()];
+        assert!(validate_profile(&valid).is_ok());
 
-        let invalid_bssid = NetworkInfoBuilder::default()
-            .ssid("home".to_string())
-            .security(NetworkSecurity::Open)
-            .bssid(Some("not-a-mac".to_string()))
-            .build()
-            .unwrap();
+        let mut invalid_bssid = profile("home", SecurityKind::Open, WifiCredentials::None);
+        invalid_bssid.id = invalid_bssid
+            .id
+            .with_pinned_bssid(Some("not-a-mac".to_string()));
         assert!(matches!(
-            validate_network(&invalid_bssid),
+            validate_profile(&invalid_bssid),
             Err(ManndError::InvalidPropertyFormat(_))
         ));
 
-        let invalid_blacklist = NetworkInfoBuilder::default()
-            .ssid("home".to_string())
-            .security(NetworkSecurity::Open)
-            .bssid_blacklist(vec!["also-not-a-mac".to_string()])
-            .build()
-            .unwrap();
+        let mut invalid_blacklist = profile("home", SecurityKind::Open, WifiCredentials::None);
+        invalid_blacklist.options.bssid_blacklist = vec!["also-not-a-mac".to_string()];
         assert!(matches!(
-            validate_network(&invalid_blacklist),
+            validate_profile(&invalid_blacklist),
             Err(ManndError::InvalidPropertyFormat(_))
         ));
     }
 
     #[test]
     fn validates_ssids_and_mac_addresses() {
-        assert!(validate_network(&network("home", NetworkSecurity::Open)).is_ok());
+        assert!(validate_profile(&profile("home", SecurityKind::Open, WifiCredentials::None)).is_ok());
         assert!(matches!(
-            validate_network(&network("  \t", NetworkSecurity::Open)),
+            validate_profile(&profile("  \t", SecurityKind::Open, WifiCredentials::None)),
             Err(ManndError::InvalidPropertyFormat(_))
         ));
 

@@ -1,4 +1,4 @@
-use mannd::store::NetworkInfo;
+use mannd::store::NetworkSummary;
 use ratatui::{
     layout::{Constraint, Flex, Layout, Margin, Offset, Rect, Spacing},
     style::Style,
@@ -13,12 +13,12 @@ use crate::{
 };
 
 pub struct PasswordPrompt<'a> {
-    network: &'a NetworkInfo,
+    network: &'a NetworkSummary,
     info: &'a PskConnectionPrompt,
 }
 
 impl<'a> PasswordPrompt<'a> {
-    pub fn new(ap: &'a NetworkInfo, info: &'a PskConnectionPrompt) -> Self {
+    pub fn new(ap: &'a NetworkSummary, info: &'a PskConnectionPrompt) -> Self {
         Self { network: ap, info }
     }
 }
@@ -61,7 +61,7 @@ impl Widget for PasswordPrompt<'_> {
         let ssid_line = Line::from(vec![
             Span::styled("  SSID: ", Style::new().fg(theme.tertiary.color())),
             Span::styled(
-                self.network.ssid.clone(),
+                self.network.id.ssid.clone(),
                 Style::new().fg(theme.accent.color()),
             ),
         ]);

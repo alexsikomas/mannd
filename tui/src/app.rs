@@ -20,7 +20,7 @@ use mannd::{
     state::messages::{
         Capability, Failure, NetworkAction, NetworkState, Process, Started, Success,
     },
-    store::{NetworkInfo, WgMeta},
+    store::{NetworkSummary, WgMeta},
     wireless::{common::NetworkFlags, wpa_supplicant::WpaInterface},
 };
 use tokio::{
@@ -146,6 +146,14 @@ async fn handle_state_update(
         NetworkState::SetNetworks(aps) => {
             if let View::Wifi(wifi_state) = &mut ui.current_view {
                 state.net_ctx.networks = aps;
+                if state.net_ctx.networks.is_empty() {
+                    wifi_state.network_cursor.index = 0;
+                } else {
+                    wifi_state.network_cursor.index = wifi_state
+                        .network_cursor
+                        .index
+                        .min(state.net_ctx.networks.len() - 1);
+                }
                 wifi_state.refresh_available_actions(&state.net_ctx.networks);
             }
         }
@@ -194,13 +202,16 @@ fn handle_success(
         Success::Generic => {
             ui.should_block = false;
         }
-        Success::Connected(network) => {
+        Success::Connected(id) => {
             ui.should_block = false;
+            for net in &mut state.net_ctx.networks {
+                net.flags.remove(NetworkFlags::CONNECTED);
+            }
             if let Some(found) = state
                 .net_ctx
                 .networks
-                .iter_mut()
-                .position(|net| net == &network)
+                .iter()
+                .position(|net| net.id == id)
             {
                 let mut net = state.net_ctx.networks.remove(found);
                 net.flags |= NetworkFlags::CONNECTED | NetworkFlags::KNOWN;
@@ -217,19 +228,35 @@ fn handle_success(
                 found.flags &= !NetworkFlags::CONNECTED;
             }
         }
-        Success::ForgotNetwork(network) => {
+        Success::ForgotNetwork(id) => {
             if let Some(found) = state
                 .net_ctx
                 .networks
-                .iter_mut()
-                .find(|net| *net == &network)
+                .iter()
+                .position(|net| net.id == id)
             {
-                found.flags &= !(NetworkFlags::CONNECTED | NetworkFlags::KNOWN);
+                if state.net_ctx.networks[found]
+                    .flags
+                    .contains(NetworkFlags::NEARBY)
+                {
+                    state.net_ctx.networks[found].flags &=
+                        !(NetworkFlags::CONNECTED | NetworkFlags::KNOWN);
+                } else {
+                    state.net_ctx.networks.remove(found);
+                }
             }
         }
     }
 
     if let View::Wifi(wifi_state) = &mut ui.current_view {
+        if state.net_ctx.networks.is_empty() {
+            wifi_state.network_cursor.index = 0;
+        } else {
+            wifi_state.network_cursor.index = wifi_state
+                .network_cursor
+                .index
+                .min(state.net_ctx.networks.len() - 1);
+        }
         wifi_state.refresh_available_actions(&state.net_ctx.networks);
     }
 
@@ -282,7 +309,7 @@ pub enum AppAction {
 }
 
 pub struct NetworkContext {
-    pub networks: Vec<NetworkInfo>,
+    pub networks: Vec<NetworkSummary>,
     pub wpa_interfaces: Option<Vec<WpaInterface>>,
     pub wg_ctx: WireguardContext,
     pub netd_files: Vec<String>,
@@ -316,5 +343,91 @@ impl Default for NetworkContext {
             wg_ctx: WireguardContext::default(),
             netd_files: vec![],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mannd::store::{NetworkId, SecurityKind};
+
+    fn summary(ssid: &str, security: SecurityKind, flags: NetworkFlags) -> NetworkSummary {
+        NetworkSummary {
+            id: NetworkId::new(ssid, security),
+            flags,
+            signal_dbm: Some(-50),
+            seen_bssid: Some("00:11:22:33:44:55".to_string()),
+            freq_mhz: Some(5180),
+        }
+    }
+
+    #[test]
+    fn connected_success_matches_scanned_row_by_network_id() {
+        let mut state = AppState::new(Capability::default());
+        let mut ui = UiState {
+            should_block: true,
+            current_view: View::MainMenu(crate::state::SelectableList::new(vec![])),
+            prompt_stack: vec![],
+            vpn_cols: 0,
+        };
+        state.net_ctx.networks = vec![
+            summary(
+                "old-net",
+                SecurityKind::Wpa2,
+                NetworkFlags::CONNECTED | NetworkFlags::KNOWN | NetworkFlags::NEARBY,
+            ),
+            summary("target-net", SecurityKind::Wpa2, NetworkFlags::NEARBY),
+        ];
+
+        let target_id = NetworkId::new("target-net", SecurityKind::Wpa2);
+        handle_success(&mut state, &mut ui, Success::Connected(target_id.clone()));
+
+        assert!(!ui.should_block);
+        assert_eq!(state.net_ctx.networks[0].id, target_id);
+        assert!(
+            state.net_ctx.networks[0]
+                .flags
+                .contains(NetworkFlags::CONNECTED | NetworkFlags::KNOWN)
+        );
+        assert!(
+            !state.net_ctx.networks[1]
+                .flags
+                .contains(NetworkFlags::CONNECTED)
+        );
+    }
+
+    #[test]
+    fn forgot_network_clears_flags_when_nearby_and_removes_when_out_of_range() {
+        let mut state = AppState::new(Capability::default());
+        let mut ui = UiState {
+            should_block: false,
+            current_view: View::MainMenu(crate::state::SelectableList::new(vec![])),
+            prompt_stack: vec![],
+            vpn_cols: 0,
+        };
+        state.net_ctx.networks = vec![
+            summary(
+                "nearby-known",
+                SecurityKind::Wpa2,
+                NetworkFlags::KNOWN | NetworkFlags::NEARBY,
+            ),
+            summary("away-known", SecurityKind::Wpa2, NetworkFlags::KNOWN),
+        ];
+
+        handle_success(
+            &mut state,
+            &mut ui,
+            Success::ForgotNetwork(NetworkId::new("nearby-known", SecurityKind::Wpa2)),
+        );
+        assert_eq!(state.net_ctx.networks.len(), 2);
+        assert!(!state.net_ctx.networks[0].flags.contains(NetworkFlags::KNOWN));
+
+        handle_success(
+            &mut state,
+            &mut ui,
+            Success::ForgotNetwork(NetworkId::new("away-known", SecurityKind::Wpa2)),
+        );
+        assert_eq!(state.net_ctx.networks.len(), 1);
+        assert_eq!(state.net_ctx.networks[0].id.ssid, "nearby-known");
     }
 }

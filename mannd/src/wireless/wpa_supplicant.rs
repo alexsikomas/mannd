@@ -20,9 +20,9 @@ use crate::{
     error::ManndError,
     modify_state,
     store::{
-        NetworkInfo, NetworkInfoBuilder, NetworkSecurity, WpaNetworkPolicyOverrideBuilder, WpaState,
+        NetworkId, NetworkProfile, NetworkSummary, SecurityKind, WifiCredentials, WpaState,
     },
-    utils::{list_interfaces, validate_network, wpa_bssid_to_string},
+    utils::{list_interfaces, validate_profile, wpa_bssid_to_string},
     wireless::{
         WifiBackend,
         common::{NetworkFlags, get_prop_from_proxy},
@@ -55,7 +55,7 @@ impl WifiBackend for WpaSupplicant {
     }
 
     #[instrument(err, skip(self))]
-    async fn get_networks(&self) -> Result<Vec<NetworkInfo>, ManndError> {
+    async fn get_networks(&self) -> Result<Vec<NetworkSummary>, ManndError> {
         let nearby = self
             .get_interface_prop::<Vec<OwnedObjectPath>>("BSSs")
             .await?;
@@ -84,45 +84,33 @@ impl WifiBackend for WpaSupplicant {
 
             saved
                 .iter()
-                .find(|s| s.ssid == conn_ssid)
-                .and_then(|s| s.bssid.clone())
+                .find(|s| s.id.ssid == conn_ssid)
+                .and_then(|s| s.id.pinned_bssid.clone())
         } else {
             None
         };
 
-        // There can be multiple BSSIDs per SSID; prefer the one with the
-        // highest signal / frequency, except when already connected
-        let mut by_ssid: HashMap<String, (NetworkInfo, u16)> = HashMap::default();
+        let mut by_ssid: HashMap<String, (NetworkSummary, u16)> = HashMap::default();
         for network in nearby {
             let (mut info, freq) = self.get_bss_info(network).await?;
 
-            if info.bssid == conn_bssid {
+            if conn_bssid.is_some() && info.seen_bssid == conn_bssid {
                 info.flags |= NetworkFlags::KNOWN | NetworkFlags::CONNECTED;
-                by_ssid.insert(info.ssid.clone(), (info, freq));
+                by_ssid.insert(info.id.ssid.clone(), (info, freq));
                 continue;
             }
 
-            if let Some(false) =
-                with_state(|state| Arc::clone(&state.wifi_config).ui.show_hidden_networks)
-                && (info.ssid.is_empty() || info.ssid.clone().into_bytes().iter().all(|&v| v == 0))
+            if with_state(|state| Arc::clone(&state.wifi_config).ui.show_hidden_networks)
+                == Some(false)
+                && (info.id.ssid.is_empty()
+                    || info.id.ssid.as_bytes().iter().all(|&v| v == 0))
             {
                 continue;
             }
 
-            // TODO: temporary needs to account for 6 GHz later
-            let is_5ghz = freq >= 5000;
-            if is_5ghz {
-                let mut policy = info
-                    .wpa_policy_override
-                    .take()
-                    .unwrap_or_else(|| WpaNetworkPolicyOverrideBuilder::default().build().unwrap());
-                policy.allow_freq_mhz.push(u32::from(freq));
-                info.wpa_policy_override = Some(policy);
-                info.bssid = None;
-            }
-
-            if let Some(prev) = by_ssid.get_mut(&info.ssid) {
-                if info
+            if let Some(prev) = by_ssid.get_mut(&info.id.ssid) {
+                if prev
+                    .0
                     .flags
                     .contains(NetworkFlags::KNOWN | NetworkFlags::CONNECTED)
                 {
@@ -133,23 +121,17 @@ impl WifiBackend for WpaSupplicant {
                     prev.0 = info;
                     prev.1 = freq;
                 }
-
-                if is_5ghz
-                    && let Some(p) = &mut prev.0.wpa_policy_override
-                {
-                    p.allow_freq_mhz.push(u32::from(freq));
-                }
             } else {
                 if let Some(ref saved) = saved_nets
-                    && saved.iter().any(|n| n.bssid == info.bssid)
+                    && saved.iter().any(|n| n.id == info.id)
                 {
                     info.flags |= NetworkFlags::KNOWN;
                 }
-                by_ssid.insert(info.ssid.clone(), (info, freq));
+                by_ssid.insert(info.id.ssid.clone(), (info, freq));
             }
         }
 
-        let mut res: Vec<NetworkInfo> = by_ssid.into_values().map(|(n, _)| n).collect();
+        let mut res: Vec<NetworkSummary> = by_ssid.into_values().map(|(n, _)| n).collect();
         with_state(|state| {
             state
                 .wifi_config
@@ -162,38 +144,8 @@ impl WifiBackend for WpaSupplicant {
     }
 
     #[instrument(err, skip_all)]
-    async fn connect_network(&self, network: &NetworkInfo) -> Result<(), ManndError> {
-        let mut net_path: Option<OwnedObjectPath> = None;
-
-        if network.flags.contains(NetworkFlags::KNOWN) {
-            let network_paths = self
-                .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
-                .await?;
-
-            for path in network_paths {
-                if self.get_known_ssid(&path).await? == network.ssid {
-                    net_path = Some(path);
-                    break;
-                }
-            }
-        }
-
-        let path = match net_path {
-            Some(p) => p,
-            None if network.flags.contains(NetworkFlags::KNOWN) => {
-                return Err(ManndError::NetworkNotFound);
-            }
-            None => self.add_network(network).await?,
-        };
-
-        if let Some(freq) = &network.pref_ghz {
-            let freqs: &'static str = freq.clone().into();
-
-            let mut props: HashMap<String, OwnedVariant> = HashMap::new();
-            props.insert("freq_list".into(), Variant::from(freqs).try_to_owned()?);
-            let proxy = self.get_network_proxy(path.clone()).await?;
-            proxy.set_property("Properties", props).await?;
-        }
+    async fn connect_network(&self, profile: &NetworkProfile) -> Result<(), ManndError> {
+        let path = self.add_network(profile).await?;
 
         self.call_interface_method_noreply("SelectNetwork", path)
             .await?;
@@ -203,14 +155,37 @@ impl WifiBackend for WpaSupplicant {
                 .app
                 .saved_networks
                 .iter_mut()
-                .find(|n| n.ssid == network.ssid)
+                .find(|n| n.id == profile.id)
             {
-                *existing = network.clone();
+                *existing = profile.clone();
             } else {
-                state.app.saved_networks.push(network.clone());
+                state.app.saved_networks.push(profile.clone());
             }
             let _ = state.db.write_app_state(&state.app);
         });
+        Ok(())
+    }
+
+    #[instrument(err, skip_all)]
+    async fn connect_known(&self, id: &NetworkId) -> Result<(), ManndError> {
+        let network_paths = self
+            .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
+            .await?;
+
+        let mut net_path = None;
+        for path in network_paths {
+            if self.get_known_ssid(&path).await? == id.ssid {
+                net_path = Some(path);
+                break;
+            }
+        }
+
+        let Some(path) = net_path else {
+            return Err(ManndError::NetworkNotFound);
+        };
+
+        self.call_interface_method_noreply("SelectNetwork", path)
+            .await?;
         Ok(())
     }
 
@@ -221,21 +196,21 @@ impl WifiBackend for WpaSupplicant {
     }
 
     #[instrument(err, skip_all)]
-    async fn forget_network(&self, network: &NetworkInfo) -> Result<(), ManndError> {
+    async fn forget_network(&self, id: &NetworkId) -> Result<(), ManndError> {
         let known = self
             .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
             .await?;
 
         for net_path in known {
             let cur_ssid = self.get_known_ssid(&net_path).await?;
-            if cur_ssid == network.ssid {
+            if cur_ssid == id.ssid {
                 self.call_interface_method_noreply("RemoveNetwork", net_path)
                     .await?;
             }
         }
 
         modify_state(|state| {
-            state.app.saved_networks.retain(|n| n.ssid != network.ssid);
+            state.app.saved_networks.retain(|n| n.id != *id);
             let _ = state.db.write_app_state(&state.app);
         });
 
@@ -272,7 +247,7 @@ impl WpaSupplicant {
         Ok(wpa)
     }
 
-    /// Returns every known interface (both managed by wpa_supplicant and
+    /// Returns every known interface (both managed by `wpa_supplicant` and
     /// unmanaged physical interfaces).  The result is used by the TUI to
     /// let the user add/remove interfaces
     #[instrument(err, skip(self))]
@@ -307,7 +282,7 @@ impl WpaSupplicant {
         Ok(result)
     }
 
-    /// Register a new interface with wpa_supplicant and make it the active one.
+    /// Register a new interface with `wpa_supplicant` and make it the active one.
     #[instrument(err, skip(self))]
     pub async fn create_interface(&mut self, ifname: &str) -> Result<(), ManndError> {
         let managed = self.create_interface_on_dbus(ifname).await?;
@@ -316,7 +291,7 @@ impl WpaSupplicant {
         Ok(())
     }
 
-    /// Deregister an interface from wpa_supplicant.  If it was the active
+    /// Deregister an interface from `wpa_supplicant`.  If it was the active
     /// interface the backend will attempt to fall back to another managed one.
     #[instrument(err, skip(self))]
     pub async fn remove_interface(&mut self, ifname: &str) -> Result<(), ManndError> {
@@ -357,7 +332,7 @@ impl WpaSupplicant {
         get_prop_from_proxy::<Vec<OwnedObjectPath>>(&proxy, "Interfaces").await
     }
 
-    /// Builds a proxy for the wpa_supplicant root service object.
+    /// Builds a proxy for the `wpa_supplicant` root service object.
     async fn root_proxy(&self) -> Result<Proxy<'_>, ManndError> {
         Ok(Proxy::new(
             &self.conn,
@@ -508,7 +483,7 @@ impl WpaSupplicant {
     async fn get_bss_info(
         &self,
         bss_path: OwnedObjectPath,
-    ) -> Result<(NetworkInfo, u16), ManndError> {
+    ) -> Result<(NetworkSummary, u16), ManndError> {
         let proxy = Proxy::new(
             &self.conn,
             self.service.clone(),
@@ -528,25 +503,20 @@ impl WpaSupplicant {
         let rsn = get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "RSN").await?;
         let security = Self::get_security(&rsn);
 
-        let info = NetworkInfoBuilder::default()
-            .ssid(ssid)
-            .bssid(Some(bssid))
-            .security(security)
-            .signal_dbm(signal_dbm)
-            .wpa_policy_override(Some(
-                WpaNetworkPolicyOverrideBuilder::default()
-                    .allow_freq_mhz(vec![freq.into()])
-                    .build()?,
-            ))
-            .flags(NetworkFlags::NEARBY)
-            .build()?;
+        let info = NetworkSummary {
+            id: NetworkId::new(ssid, security),
+            flags: NetworkFlags::NEARBY,
+            signal_dbm,
+            seen_bssid: Some(bssid),
+            freq_mhz: Some(freq),
+        };
 
         Ok((info, freq))
     }
 
-    fn get_security(rsn: &HashMap<String, OwnedVariant>) -> NetworkSecurity {
+    fn get_security(rsn: &HashMap<String, OwnedVariant>) -> SecurityKind {
         if rsn.is_empty() {
-            return NetworkSecurity::Open;
+            return SecurityKind::Open;
         }
 
         let key_mgmt: Vec<String> = rsn
@@ -555,7 +525,7 @@ impl WpaSupplicant {
             .unwrap_or_default();
 
         if key_mgmt.is_empty() {
-            return NetworkSecurity::Open;
+            return SecurityKind::Open;
         }
 
         let has = |needle: &str| {
@@ -569,26 +539,19 @@ impl WpaSupplicant {
         let owe = has("owe");
 
         if owe {
-            return NetworkSecurity::Owe;
+            return SecurityKind::Owe;
         }
         if sae && psk {
-            return NetworkSecurity::Wpa3Transition {
-                password: String::new(),
-            };
+            return SecurityKind::Wpa3Transition;
         }
         if sae {
-            return NetworkSecurity::Wpa3Sae {
-                password: String::new(),
-                pwe: None,
-            };
+            return SecurityKind::Wpa3Sae;
         }
         if psk {
-            return NetworkSecurity::Wpa2 {
-                passphrase: String::new(),
-            };
+            return SecurityKind::Wpa2;
         }
 
-        NetworkSecurity::Open
+        SecurityKind::Open
     }
 }
 
@@ -642,48 +605,62 @@ impl WpaSupplicant {
     }
 
     fn build_add_network_body(
-        network: &NetworkInfo,
+        profile: &NetworkProfile,
     ) -> Result<HashMap<String, OwnedVariant>, ManndError> {
         let mut body = HashMap::new();
 
         body.insert(
             "ssid".into(),
-            Variant::new(network.ssid.as_str()).try_to_owned()?,
+            Variant::new(profile.id.ssid.as_str()).try_to_owned()?,
         );
 
-        if network.hidden {
+        if let Some(bssid) = &profile.id.pinned_bssid {
+            body.insert("bssid".into(), Variant::new(bssid.as_str()).try_to_owned()?);
+        }
+
+        if profile.options.hidden {
             body.insert("scan_ssid".into(), Variant::new(1_i32).try_to_owned()?);
         }
 
-        match &network.security {
-            NetworkSecurity::Open => {
+        match (profile.id.security, &profile.credentials) {
+            (SecurityKind::Open, _) => {
                 body.insert("key_mgmt".into(), Variant::new("NONE").try_to_owned()?);
             }
-            NetworkSecurity::Wpa2 { passphrase } => {
+            (SecurityKind::Owe, _) => {
+                body.insert("key_mgmt".into(), Variant::new("OWE").try_to_owned()?);
+            }
+            (SecurityKind::Wpa2, WifiCredentials::Passphrase(passphrase)) => {
+                body.insert("key_mgmt".into(), Variant::new("WPA-PSK").try_to_owned()?);
                 body.insert(
                     "psk".into(),
-                    Variant::new(passphrase.as_str()).try_to_owned()?,
+                    Variant::new(passphrase.expose()).try_to_owned()?,
                 );
             }
-            NetworkSecurity::Wpa2Hex { psk_hex } => {
-                body.insert("psk".into(), Variant::new(psk_hex.as_str()).try_to_owned()?);
+            (SecurityKind::Wpa2, WifiCredentials::PskHex(psk_hex)) => {
+                body.insert("key_mgmt".into(), Variant::new("WPA-PSK").try_to_owned()?);
+                body.insert("psk".into(), Variant::new(psk_hex.expose()).try_to_owned()?);
             }
-            NetworkSecurity::Wpa3Sae { password, .. } => {
+            (SecurityKind::Wpa3Sae, WifiCredentials::Passphrase(password)) => {
                 body.insert("key_mgmt".into(), Variant::new("SAE").try_to_owned()?);
                 body.insert(
                     "sae_password".into(),
-                    Variant::new(password.as_str()).try_to_owned()?,
+                    Variant::new(password.expose()).try_to_owned()?,
                 );
             }
-            NetworkSecurity::Wpa3Transition { password } => {
-                body.insert("psk".into(), Variant::new(password.as_str()).try_to_owned()?);
+            (SecurityKind::Wpa3Transition, WifiCredentials::Passphrase(password)) => {
+                body.insert(
+                    "key_mgmt".into(),
+                    Variant::new("WPA-PSK SAE").try_to_owned()?,
+                );
+                body.insert("psk".into(), Variant::new(password.expose()).try_to_owned()?);
             }
-            NetworkSecurity::Owe => {
-                body.insert("key_mgmt".into(), Variant::new("OWE").try_to_owned()?);
+            (security, _) if !security.is_supported() => {
+                return Err(ManndError::UnsupportedSecurity(security));
             }
+            _ => return Err(ManndError::InvalidSecurityType),
         }
 
-        if let Some(freq) = &network.pref_ghz {
+        if let Some(freq) = &profile.options.pref_ghz {
             let freqs: &'static str = freq.clone().into();
             body.insert("freq_list".into(), Variant::new(freqs).try_to_owned()?);
         }
@@ -692,14 +669,14 @@ impl WpaSupplicant {
     }
 
     #[instrument(err, skip_all)]
-    async fn add_network(&self, network: &NetworkInfo) -> Result<OwnedObjectPath, ManndError> {
-        validate_network(network)?;
+    async fn add_network(&self, profile: &NetworkProfile) -> Result<OwnedObjectPath, ManndError> {
+        validate_profile(profile)?;
 
         if self.active_interface.is_none() {
             return Err(ManndError::WpaNoInterfaces);
         }
 
-        let body = WpaSupplicant::build_add_network_body(network)?;
+        let body = Self::build_add_network_body(profile)?;
 
         let proxy = self.active_interface_proxy().await?;
         let network_path: OwnedObjectPath = proxy.call("AddNetwork", &body).await?;
@@ -729,6 +706,7 @@ pub enum WpaInterface {
 }
 
 impl WpaInterface {
+    #[must_use]
     pub fn name(&self) -> &str {
         match self {
             Self::Managed(interface) => &interface.name,
@@ -736,6 +714,7 @@ impl WpaInterface {
         }
     }
 
+    #[must_use]
     pub const fn is_managed(&self) -> bool {
         matches!(self, Self::Managed(_))
     }
@@ -744,7 +723,7 @@ impl WpaInterface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Ghz, NetworkInfoBuilder};
+    use crate::store::{Ghz, NetworkOptions, Secret};
 
     fn key_mgmt(values: &[&str]) -> HashMap<String, OwnedVariant> {
         HashMap::from([(
@@ -760,12 +739,12 @@ mod tests {
         )])
     }
 
-    fn network(ssid: &str, security: NetworkSecurity) -> NetworkInfo {
-        NetworkInfoBuilder::default()
-            .ssid(ssid.to_string())
-            .security(security)
-            .build()
-            .unwrap()
+    fn profile(ssid: &str, security: SecurityKind, credentials: WifiCredentials) -> NetworkProfile {
+        NetworkProfile::new(
+            NetworkId::new(ssid, security),
+            credentials,
+            NetworkOptions::default(),
+        )
     }
 
     fn string_property<'a>(properties: &'a HashMap<String, OwnedVariant>, name: &str) -> &'a str {
@@ -775,29 +754,12 @@ mod tests {
     #[test]
     fn maps_wpa_key_management_to_security_types() {
         let cases = [
-            (vec![], NetworkSecurity::Open),
-            (
-                vec!["WPA2-PSK"],
-                NetworkSecurity::Wpa2 {
-                    passphrase: String::new(),
-                },
-            ),
-            (
-                vec!["SAE"],
-                NetworkSecurity::Wpa3Sae {
-                    password: String::new(),
-                    pwe: None,
-                },
-            ),
-            (
-                vec!["WPA-PSK", "SAE"],
-                NetworkSecurity::Wpa3Transition {
-                    password: String::new(),
-                },
-            ),
-            (vec!["OWE"], NetworkSecurity::Owe),
-            // OWE takes precedence if a daemon reports multiple key-management modes.
-            (vec!["SAE", "PSK", "OWE"], NetworkSecurity::Owe),
+            (vec![], SecurityKind::Open),
+            (vec!["WPA2-PSK"], SecurityKind::Wpa2),
+            (vec!["SAE"], SecurityKind::Wpa3Sae),
+            (vec!["WPA-PSK", "SAE"], SecurityKind::Wpa3Transition),
+            (vec!["OWE"], SecurityKind::Owe),
+            (vec!["SAE", "PSK", "OWE"], SecurityKind::Owe),
         ];
 
         for (key_mgmt_values, expected) in cases {
@@ -814,26 +776,25 @@ mod tests {
         )]);
         assert_eq!(
             WpaSupplicant::get_security(&malformed),
-            NetworkSecurity::Open
+            SecurityKind::Open
         );
     }
 
     #[test]
     fn builds_wpa_network_properties_for_security_and_options() {
-        let open =
-            WpaSupplicant::build_add_network_body(&network("open-net", NetworkSecurity::Open))
-                .unwrap();
+        let open = WpaSupplicant::build_add_network_body(&profile(
+            "open-net",
+            SecurityKind::Open,
+            WifiCredentials::None,
+        ))
+        .unwrap();
         assert_eq!(string_property(&open, "ssid"), "open-net");
         assert_eq!(string_property(&open, "key_mgmt"), "NONE");
         assert!(!open.contains_key("psk"));
 
-        let hidden = NetworkInfoBuilder::default()
-            .ssid("hidden-net".to_string())
-            .security(NetworkSecurity::Open)
-            .hidden(true)
-            .pref_ghz(Some(Ghz::Five))
-            .build()
-            .unwrap();
+        let mut hidden = profile("hidden-net", SecurityKind::Open, WifiCredentials::None);
+        hidden.options.hidden = true;
+        hidden.options.pref_ghz = Some(Ghz::Five);
         let hidden = WpaSupplicant::build_add_network_body(&hidden).unwrap();
         assert_eq!(hidden["scan_ssid"].downcast_ref::<i32>().unwrap(), 1);
         assert_eq!(
@@ -841,46 +802,48 @@ mod tests {
             "5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700 5720 5745 5765 5785 5805 5825"
         );
 
-        let wpa2 = WpaSupplicant::build_add_network_body(&network(
+        let wpa2 = WpaSupplicant::build_add_network_body(&profile(
             "wpa2-net",
-            NetworkSecurity::Wpa2 {
-                passphrase: "passphrase".to_string(),
-            },
+            SecurityKind::Wpa2,
+            WifiCredentials::Passphrase(Secret::new("passphrase")),
         ))
         .unwrap();
+        assert_eq!(string_property(&wpa2, "key_mgmt"), "WPA-PSK");
         assert_eq!(string_property(&wpa2, "psk"), "passphrase");
 
-        let wpa2_hex = WpaSupplicant::build_add_network_body(&network(
+        let wpa2_hex = WpaSupplicant::build_add_network_body(&profile(
             "wpa2-hex",
-            NetworkSecurity::Wpa2Hex {
-                psk_hex: "a".repeat(64),
-            },
+            SecurityKind::Wpa2,
+            WifiCredentials::PskHex(Secret::new("a".repeat(64))),
         ))
         .unwrap();
+        assert_eq!(string_property(&wpa2_hex, "key_mgmt"), "WPA-PSK");
         assert_eq!(string_property(&wpa2_hex, "psk"), "a".repeat(64));
 
-        let wpa3 = WpaSupplicant::build_add_network_body(&network(
+        let wpa3 = WpaSupplicant::build_add_network_body(&profile(
             "wpa3-net",
-            NetworkSecurity::Wpa3Sae {
-                password: "sae-password".to_string(),
-                pwe: None,
-            },
+            SecurityKind::Wpa3Sae,
+            WifiCredentials::Passphrase(Secret::new("sae-password")),
         ))
         .unwrap();
         assert_eq!(string_property(&wpa3, "key_mgmt"), "SAE");
         assert_eq!(string_property(&wpa3, "sae_password"), "sae-password");
 
-        let transition = WpaSupplicant::build_add_network_body(&network(
+        let transition = WpaSupplicant::build_add_network_body(&profile(
             "transition-net",
-            NetworkSecurity::Wpa3Transition {
-                password: "transition-password".to_string(),
-            },
+            SecurityKind::Wpa3Transition,
+            WifiCredentials::Passphrase(Secret::new("transition-password")),
         ))
         .unwrap();
+        assert_eq!(string_property(&transition, "key_mgmt"), "WPA-PSK SAE");
         assert_eq!(string_property(&transition, "psk"), "transition-password");
 
-        let owe = WpaSupplicant::build_add_network_body(&network("owe-net", NetworkSecurity::Owe))
-            .unwrap();
+        let owe = WpaSupplicant::build_add_network_body(&profile(
+            "owe-net",
+            SecurityKind::Owe,
+            WifiCredentials::None,
+        ))
+        .unwrap();
         assert_eq!(string_property(&owe, "key_mgmt"), "OWE");
     }
 }

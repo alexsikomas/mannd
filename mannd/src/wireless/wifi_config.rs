@@ -1,5 +1,5 @@
 use crate::{
-    context, error::ManndError, safe_fs::SafeDir, store::NetworkInfo,
+    context, error::ManndError, safe_fs::SafeDir, store::NetworkSummary,
     wireless::common::NetworkFlags,
 };
 use serde::{Deserialize, Serialize};
@@ -86,8 +86,8 @@ pub enum WifiUiSort {
 }
 
 impl WifiUiSort {
-    pub fn sort_networks(&self, networks: &mut [NetworkInfo]) {
-        let get_tier = |n: &NetworkInfo| -> u8 {
+    pub fn sort_networks(&self, networks: &mut [NetworkSummary]) {
+        let get_tier = |n: &NetworkSummary| -> u8 {
             let is_conn = n.flags.contains(NetworkFlags::CONNECTED);
             let is_known = n.flags.contains(NetworkFlags::KNOWN);
             let is_near = n.flags.contains(NetworkFlags::NEARBY);
@@ -114,9 +114,9 @@ impl WifiUiSort {
                             (None, None) => Ordering::Equal,
                         };
                         signal_ord.then_with(|| {
-                            a.ssid
+                            a.id.ssid
                                 .to_ascii_lowercase()
-                                .cmp(&b.ssid.to_ascii_lowercase())
+                                .cmp(&b.id.ssid.to_ascii_lowercase())
                         })
                     })
                 });
@@ -124,18 +124,18 @@ impl WifiUiSort {
             Self::NameAsc => {
                 networks.sort_by(|a, b| {
                     get_tier(a).cmp(&get_tier(b)).then_with(|| {
-                        a.ssid
+                        a.id.ssid
                             .to_ascii_lowercase()
-                            .cmp(&b.ssid.to_ascii_lowercase())
+                            .cmp(&b.id.ssid.to_ascii_lowercase())
                     })
                 });
             }
             Self::NameDesc => {
                 networks.sort_by(|a, b| {
                     get_tier(a).cmp(&get_tier(b)).then_with(|| {
-                        b.ssid
+                        b.id.ssid
                             .to_ascii_lowercase()
-                            .cmp(&a.ssid.to_ascii_lowercase())
+                            .cmp(&a.id.ssid.to_ascii_lowercase())
                     })
                 });
             }
@@ -212,22 +212,22 @@ pub enum BandType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{NetworkInfoBuilder, NetworkSecurity};
+    use crate::store::{NetworkId, SecurityKind};
 
-    fn network(ssid: &str, flags: NetworkFlags, signal_dbm: Option<i16>) -> NetworkInfo {
-        NetworkInfoBuilder::default()
-            .ssid(ssid.to_string())
-            .security(NetworkSecurity::Open)
-            .flags(flags)
-            .signal_dbm(signal_dbm)
-            .build()
-            .unwrap()
+    fn network(ssid: &str, flags: NetworkFlags, signal_dbm: Option<i16>) -> NetworkSummary {
+        NetworkSummary {
+            id: NetworkId::new(ssid, SecurityKind::Open),
+            flags,
+            signal_dbm,
+            seen_bssid: None,
+            freq_mhz: None,
+        }
     }
 
-    fn names(networks: &[NetworkInfo]) -> Vec<&str> {
+    fn names(networks: &[NetworkSummary]) -> Vec<&str> {
         networks
             .iter()
-            .map(|network| network.ssid.as_str())
+            .map(|network| network.id.ssid.as_str())
             .collect()
     }
 

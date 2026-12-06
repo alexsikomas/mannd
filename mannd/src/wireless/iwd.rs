@@ -1,4 +1,3 @@
-use core::default::Default;
 // Dbus api: https://git.kernel.org/pub/scm/network/wireless/iwd.git/tree/doc
 use futures::StreamExt;
 use std::{collections::HashMap, fmt::Debug, sync::Arc, time::Duration};
@@ -13,7 +12,7 @@ use zbus::{
 use crate::{
     error::ManndError,
     modify_state,
-    store::{NetworkInfo, NetworkInfoBuilder, NetworkSecurity},
+    store::{NetworkId, NetworkProfile, NetworkSummary, SecurityKind, WifiCredentials},
     utils::ssid_to_hex,
     wireless::{
         WifiBackend,
@@ -53,7 +52,7 @@ impl WifiBackend for Iwd {
     }
 
     #[instrument(err, skip(self))]
-    async fn get_networks(&self) -> Result<Vec<NetworkInfo>, ManndError> {
+    async fn get_networks(&self) -> Result<Vec<NetworkSummary>, ManndError> {
         let station = self.get_interface_proxy("Station").await?;
         let nearby_raw: Vec<(OwnedObjectPath, i16)> =
             station.call("GetOrderedNetworks", &()).await?;
@@ -62,15 +61,14 @@ impl WifiBackend for Iwd {
             return Ok(vec![]);
         }
 
-        let mut nearby_info: Vec<NetworkInfo> = vec![];
+        let mut nearby_info: Vec<NetworkSummary> = vec![];
         for ap in nearby_raw {
             nearby_info.push(self.get_ap_info(ap.0, Some(ap.1)).await?);
         }
 
-        // since iwd stores network info we don't need to get stored networks
-        let mut by_ssid: HashMap<String, NetworkInfo> = nearby_info
+        let mut by_ssid: HashMap<String, NetworkSummary> = nearby_info
             .into_iter()
-            .map(|n| (n.ssid.clone(), n))
+            .map(|n| (n.id.ssid.clone(), n))
             .collect();
 
         let obj_proxy = ObjectManagerProxy::new(&self.conn, self.service.clone(), "/").await?;
@@ -82,31 +80,30 @@ impl WifiBackend for Iwd {
             let ssid = props
                 .get("Name")
                 .and_then(|v| v.downcast_ref::<&str>().ok())
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .unwrap_or_default();
 
             let sec_str = props
                 .get("Type")
                 .and_then(|v| v.downcast_ref::<&str>().ok())
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .unwrap_or_default();
 
             if !ssid.is_empty() {
                 by_ssid
                     .entry(ssid.clone())
                     .and_modify(|n| n.flags.insert(NetworkFlags::KNOWN))
-                    .or_insert_with(|| {
-                        NetworkInfoBuilder::default()
-                            .ssid(ssid)
-                            .security(Self::iwd_type_to_security(&sec_str))
-                            .flags(NetworkFlags::KNOWN)
-                            .build()
-                            .expect("NetworkInfoBuilder shouldn't fail")
+                    .or_insert_with(|| NetworkSummary {
+                        id: NetworkId::new(ssid, Self::iwd_type_to_security(&sec_str)),
+                        flags: NetworkFlags::KNOWN,
+                        signal_dbm: None,
+                        seen_bssid: None,
+                        freq_mhz: None,
                     });
             }
         }
 
-        let mut networks: Vec<NetworkInfo> = by_ssid.into_values().collect();
+        let mut networks: Vec<NetworkSummary> = by_ssid.into_values().collect();
         with_state(|state| {
             state
                 .wifi_config
@@ -118,88 +115,35 @@ impl WifiBackend for Iwd {
     }
 
     #[instrument(err, skip_all)]
-    async fn connect_network(&self, network: &NetworkInfo) -> Result<(), ManndError> {
-        let password = match &network.security {
-            NetworkSecurity::Wpa2 { passphrase } => Some(passphrase.clone()),
-            NetworkSecurity::Wpa3Sae { password, .. }
-            | NetworkSecurity::Wpa3Transition { password } => Some(password.clone()),
-            _ => None,
+    async fn connect_network(&self, profile: &NetworkProfile) -> Result<(), ManndError> {
+        let password = match &profile.credentials {
+            WifiCredentials::Passphrase(secret) | WifiCredentials::PskHex(secret) => {
+                Some(secret.expose().to_string())
+            }
+            WifiCredentials::None => None,
         };
 
-        if let Some(ref pass) = password
-            && let Ok(mut writer) = self.agent_state.try_write()
-        {
-            writer.password = Some(pass.to_string());
-        }
+        self.connect_by_id(&profile.id, password.as_deref()).await?;
 
-        let proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            self.network_path(network),
-            "net.connman.iwd.Network",
-        )
-        .await?;
-        proxy.call_noreply("Connect", &()).await?;
-
-        let proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            self.path.clone(),
-            "org.freedesktop.DBus.Properties",
-        )
-        .await?;
-
-        // questionable, would prefer to move to signals but we
-        // need to modify state later
-        let mut signal = proxy.receive_signal("PropertiesChanged").await?;
-        let timeout_s = Duration::from_secs(10);
-
-        let conn_res = timeout(timeout_s, async {
-            while let Some(next) = signal.next().await {
-                let body = next.body();
-                let (_, changed_properties, _): (String, HashMap<String, OwnedVariant>, Vec<String>) =
-                    body.deserialize()?;
-                if let Some(val) = changed_properties.get("State") {
-                    let state = val.downcast_ref::<String>()?;
-                    if state == "disconnected" {
-                        return Err(ManndError::ConnectionFailed("Wrong password".to_string()));
-                    } else if state == "connected" {
-                        return Ok(());
-                    }
-                }
+        modify_state(|state| {
+            if let Some(existing) = state
+                .app
+                .saved_networks
+                .iter_mut()
+                .find(|n| n.id == profile.id)
+            {
+                *existing = profile.clone();
+            } else {
+                state.app.saved_networks.push(profile.clone());
             }
-            Err(ManndError::ConnectionFailed(
-                "Signal stream ended unexpectedly".to_string(),
-            ))
-        })
-        .await;
+            let _ = state.db.write_app_state(&state.app);
+        });
+        Ok(())
+    }
 
-        match conn_res {
-            Ok(Ok(())) => {
-                modify_state(|state| {
-                    if let Some(existing) = state
-                        .app
-                        .saved_networks
-                        .iter_mut()
-                        .find(|n| n.ssid == network.ssid)
-                    {
-                        // only save if pass not empty which would
-                        // indicate that this is known network reconnect
-                        if let Some(p) = password
-                            && !p.is_empty()
-                        {
-                            *existing = network.clone();
-                        }
-                    } else {
-                        state.app.saved_networks.push(network.clone());
-                    }
-                    let _ = state.db.write_app_state(&state.app);
-                });
-                Ok(())
-            }
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(ManndError::ConnectionFailed("Wrong password".to_string())),
-        }
+    #[instrument(err, skip_all)]
+    async fn connect_known(&self, id: &NetworkId) -> Result<(), ManndError> {
+        self.connect_by_id(id, None).await
     }
 
     #[instrument(err, skip(self))]
@@ -220,11 +164,11 @@ impl WifiBackend for Iwd {
     }
 
     #[instrument(err, skip_all)]
-    async fn forget_network(&self, network: &NetworkInfo) -> Result<(), ManndError> {
+    async fn forget_network(&self, id: &NetworkId) -> Result<(), ManndError> {
         let proxy = Proxy::new(
             &self.conn,
             self.service.clone(),
-            self.known_network_path(network),
+            Self::known_network_path(id),
             "net.connman.iwd.KnownNetwork",
         )
         .await?;
@@ -232,9 +176,9 @@ impl WifiBackend for Iwd {
         let res: Result<(), zbus::Error> = proxy.call("Forget", &()).await;
         match res {
             Ok(()) => {
-                info!("Successfully forgot: {}", network.ssid);
+                info!("Successfully forgot: {}", id.ssid);
                 modify_state(|state| {
-                    state.app.saved_networks.retain(|n| n.ssid != network.ssid);
+                    state.app.saved_networks.retain(|n| n.id != *id);
                     let _ = state.db.write_app_state(&state.app);
                 });
                 Ok(())
@@ -295,12 +239,70 @@ impl Iwd {
 
 // Helper methods
 impl Iwd {
+    async fn connect_by_id(
+        &self,
+        id: &NetworkId,
+        password: Option<&str>,
+    ) -> Result<(), ManndError> {
+        if let Some(pass) = password
+            && let Ok(mut writer) = self.agent_state.try_write()
+        {
+            writer.password = Some(pass.to_string());
+        }
+
+        let proxy = Proxy::new(
+            &self.conn,
+            self.service.clone(),
+            self.network_path(id),
+            "net.connman.iwd.Network",
+        )
+        .await?;
+        proxy.call_noreply("Connect", &()).await?;
+
+        let proxy = Proxy::new(
+            &self.conn,
+            self.service.clone(),
+            self.path.clone(),
+            "org.freedesktop.DBus.Properties",
+        )
+        .await?;
+
+        let mut signal = proxy.receive_signal("PropertiesChanged").await?;
+        let timeout_s = Duration::from_secs(10);
+
+        let conn_res = timeout(timeout_s, async {
+            while let Some(next) = signal.next().await {
+                let body = next.body();
+                let (_, changed_properties, _): (String, HashMap<String, OwnedVariant>, Vec<String>) =
+                    body.deserialize()?;
+                if let Some(val) = changed_properties.get("State") {
+                    let state = val.downcast_ref::<String>()?;
+                    if state == "disconnected" {
+                        return Err(ManndError::ConnectionFailed("Wrong password".to_string()));
+                    } else if state == "connected" {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(ManndError::ConnectionFailed(
+                "Signal stream ended unexpectedly".to_string(),
+            ))
+        })
+        .await;
+
+        match conn_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(ManndError::ConnectionFailed("Wrong password".to_string())),
+        }
+    }
+
     #[instrument(err, skip(self))]
     async fn get_ap_info(
         &self,
         path: OwnedObjectPath,
         signal_dbm: Option<i16>,
-    ) -> Result<NetworkInfo, ManndError> {
+    ) -> Result<NetworkSummary, ManndError> {
         let proxy = Proxy::new(
             &self.conn,
             self.service.clone(),
@@ -325,12 +327,13 @@ impl Iwd {
             flags |= NetworkFlags::CONNECTED;
         }
 
-        Ok(NetworkInfoBuilder::default()
-            .ssid(ssid)
-            .security(Self::iwd_type_to_security(&sec_str))
-            .signal_dbm(signal_dbm)
-            .flags(flags)
-            .build()?)
+        Ok(NetworkSummary {
+            id: NetworkId::new(ssid, Self::iwd_type_to_security(&sec_str)),
+            flags,
+            signal_dbm,
+            seen_bssid: None,
+            freq_mhz: None,
+        })
     }
 
     /// Returns the first iwd Device object path found, or an error if none exists.
@@ -398,36 +401,34 @@ impl Iwd {
         .await?)
     }
 
-    fn network_path(&self, network: &NetworkInfo) -> String {
+    fn network_path(&self, id: &NetworkId) -> String {
         format!(
             "{}/{}_{}",
             self.path,
-            ssid_to_hex(&network.ssid),
-            Self::iwd_security_type(&network.security)
+            ssid_to_hex(&id.ssid),
+            Self::iwd_security_type(id.security)
         )
     }
 
-    fn known_network_path(&self, network: &NetworkInfo) -> String {
+    fn known_network_path(id: &NetworkId) -> String {
         format!(
             "/net/connman/iwd/{}_{}",
-            ssid_to_hex(&network.ssid),
-            Self::iwd_security_type(&network.security)
+            ssid_to_hex(&id.ssid),
+            Self::iwd_security_type(id.security)
         )
     }
 
-    const fn iwd_security_type(security: &NetworkSecurity) -> &'static str {
+    const fn iwd_security_type(security: SecurityKind) -> &'static str {
         match security {
-            NetworkSecurity::Open | NetworkSecurity::Owe => "open",
+            SecurityKind::Open | SecurityKind::Owe => "open",
             _ => "psk",
         }
     }
 
-    fn iwd_type_to_security(type_str: &str) -> NetworkSecurity {
+    fn iwd_type_to_security(type_str: &str) -> SecurityKind {
         match type_str {
-            "psk" => NetworkSecurity::Wpa2 {
-                passphrase: String::new(),
-            },
-            _ => NetworkSecurity::Open,
+            "psk" => SecurityKind::Wpa2,
+            _ => SecurityKind::Open,
         }
     }
 }

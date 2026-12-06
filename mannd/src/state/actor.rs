@@ -55,7 +55,7 @@ impl NetworkActor {
                 let wg_installed = Command::new("wg")
                     .arg("--version")
                     .output()
-                    .map_or(false, |_| true);
+                    .is_ok_and(|_| true);
 
                 // TODO: check state
                 let caps = Capability {
@@ -128,15 +128,17 @@ impl NetworkActor {
                     )));
                 }
             },
-            WifiAction::Connect(network) => {
+            WifiAction::Connect(profile) => {
                 state_send.push(NetworkState::Start(Started(Process::WifiConnect)));
-                match self.controller.connect_network(network).await {
+                match self.controller.connect_network(profile).await {
                     Ok(()) => {
                         info!("Connection to network was successful");
-                        state_send.push(NetworkState::Success(Success::Connected(network.clone())));
+                        state_send.push(NetworkState::Success(Success::Connected(
+                            profile.id.clone(),
+                        )));
                     }
                     Err(e) => {
-                        tracing::error!(ssid = %network.ssid, "[Wi-Fi]: Connection to network was not successful. {e}");
+                        tracing::error!(ssid = %profile.id.ssid, "[Wi-Fi]: Connection to network was not successful. {e}");
                         state_send.push(NetworkState::Failed(Failure::new(
                             Process::WifiConnect,
                             e.to_string(),
@@ -144,13 +146,12 @@ impl NetworkActor {
                     }
                 }
             }
-            WifiAction::ConnectKnown(network) => match self.controller.connect_network(network).await
-            {
+            WifiAction::ConnectKnown(id) => match self.controller.connect_known(id).await {
                 Ok(()) => {
-                    state_send.push(NetworkState::Success(Success::Connected(network.clone())));
+                    state_send.push(NetworkState::Success(Success::Connected(id.clone())));
                 }
                 Err(e) => {
-                    tracing::warn!(ssid = %network.ssid, "[Wi-Fi]: Could not connect to a known network. Error: {e}");
+                    tracing::warn!(ssid = %id.ssid, "[Wi-Fi]: Could not connect to a known network. Error: {e}");
                     state_send.push(NetworkState::Failed(Failure::new(
                         Process::WifiConnect,
                         e.to_string(),
@@ -170,22 +171,20 @@ impl NetworkActor {
                     )));
                 }
             },
-            WifiAction::Forget(network) => match self.controller.remove_network(network).await {
+            WifiAction::Forget(id) => match self.controller.remove_network(id).await {
                 Ok(()) => {
-                    info!("[Wi-Fi]: Network {} forgotten", network.ssid);
-                    state_send.push(NetworkState::Success(Success::ForgotNetwork(
-                        network.clone(),
-                    )));
+                    info!("[Wi-Fi]: Network {} forgotten", id.ssid);
+                    state_send.push(NetworkState::Success(Success::ForgotNetwork(id.clone())));
                 }
                 Err(e) => {
-                    tracing::error!(ssid = %network.ssid, "[Wi-Fi]: Failed to forget network: {e}");
+                    tracing::error!(ssid = %id.ssid, "[Wi-Fi]: Failed to forget network: {e}");
                     state_send.push(NetworkState::Failed(Failure::new(
                         Process::Generic,
                         e.to_string(),
                     )));
                 }
             },
-        };
+        }
 
         Ok(())
     }
@@ -214,11 +213,9 @@ impl NetworkActor {
                 }
             }
             WireguardAction::Toggle => {
-                if !self.controller.is_wireguard_connected() {
-                    if let Ok(()) = self.controller.start_wireguard().await {}
-                } else {
-                    if let Ok(()) = self.controller.remove_wireguard_iface().await {}
-                }
+                if self.controller.is_wireguard_connected() {
+                    if matches!(self.controller.remove_wireguard_iface().await, Ok(())) {}
+                } else if matches!(self.controller.start_wireguard().await, Ok(())) {}
             }
         }
 

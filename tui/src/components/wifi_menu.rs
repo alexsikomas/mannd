@@ -1,5 +1,5 @@
 use mannd::{
-    store::{NetworkInfo, NetworkSecurity},
+    store::{NetworkSummary, SecurityKind},
     wireless::common::NetworkFlags,
 };
 use ratatui::{
@@ -16,12 +16,12 @@ use crate::{
 };
 
 pub struct Connection<'a> {
-    networks: &'a [NetworkInfo],
+    networks: &'a [NetworkSummary],
     conn_state: &'a WifiState,
 }
 
 impl<'a> Connection<'a> {
-    pub fn new(networks: &'a [NetworkInfo], conn_state: &'a WifiState) -> Self {
+    pub fn new(networks: &'a [NetworkSummary], conn_state: &'a WifiState) -> Self {
         Self {
             networks,
             conn_state,
@@ -66,9 +66,9 @@ impl Widget for Connection<'_> {
             let is_focused = self.conn_state.focused_area == ConnectionFocus::Networks;
             let network_style = self.network_style(network, is_focused, theme);
 
-            let mut spans = vec![Span::styled(network.ssid.clone(), network_style)];
+            let mut spans = vec![Span::styled(network.id.ssid.clone(), network_style)];
 
-            let sec_span = Self::security_span(&network.security, network_style);
+            let sec_span = Self::security_span(network.id.security, network_style);
             spans.push(sec_span);
 
             let line = Line::from(spans);
@@ -138,9 +138,9 @@ impl Widget for Connection<'_> {
 }
 
 impl<'a> Connection<'a> {
-    fn security_span(security: &NetworkSecurity, network_style: Style) -> Span<'a> {
+    fn security_span(security: SecurityKind, network_style: Style) -> Span<'a> {
         match security {
-            NetworkSecurity::Open | NetworkSecurity::Owe => {
+            SecurityKind::Open | SecurityKind::Owe => {
                 Span::styled(" (Open)".to_string(), network_style)
             }
             _ => Span::styled("  ".to_string(), network_style.bold()),
@@ -173,7 +173,7 @@ impl<'a> Connection<'a> {
         }
     }
 
-    fn network_style(&self, ap: &NetworkInfo, is_focused: bool, theme: &Theme) -> Style {
+    fn network_style(&self, ap: &NetworkSummary, is_focused: bool, theme: &Theme) -> Style {
         let mut style = Style::new();
         if ap.flags.contains(NetworkFlags::CONNECTED) && is_focused {
             let fg_col = theme.success.color();

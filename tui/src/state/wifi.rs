@@ -1,7 +1,7 @@
 use mannd::{
     controller::WifiDaemonType,
     state::messages::{NetworkAction, WifiAction, WpaAction},
-    store::{NetworkInfo, NetworkSecurity},
+    store::{NetworkOptions, NetworkProfile, NetworkSummary, SecurityKind, WifiCredentials},
     wireless::common::NetworkFlags,
 };
 
@@ -61,7 +61,7 @@ impl WifiState {
         }
     }
 
-    pub fn refresh_available_actions(&mut self, networks: &[NetworkInfo]) {
+    pub fn refresh_available_actions(&mut self, networks: &[NetworkSummary]) {
         let perma_actions = ConnectionAction::perma_actions();
         self.actions.items.retain(|a| perma_actions.contains(a));
 
@@ -114,23 +114,25 @@ impl Component for WifiState {
                                 if network.flags.contains(NetworkFlags::KNOWN) {
                                     return StateResult::Command(StateCommand::NetworkAction(
                                         NetworkAction::Wifi(WifiAction::ConnectKnown(
-                                            network.clone(),
+                                            network.id.clone(),
                                         )),
                                     ));
                                 }
 
-                                match &network.security {
-                                    NetworkSecurity::Open | NetworkSecurity::Owe => {
+                                match network.id.security {
+                                    SecurityKind::Open | SecurityKind::Owe => {
+                                        let profile = NetworkProfile::new(
+                                            network.id.clone(),
+                                            WifiCredentials::None,
+                                            NetworkOptions::default(),
+                                        );
                                         StateResult::Command(StateCommand::NetworkAction(
-                                            NetworkAction::Wifi(WifiAction::Connect(
-                                                network.clone(),
-                                            )),
+                                            NetworkAction::Wifi(WifiAction::Connect(profile)),
                                         ))
                                     }
-                                    NetworkSecurity::Wpa2 { .. }
-                                    | NetworkSecurity::Wpa2Hex { .. }
-                                    | NetworkSecurity::Wpa3Sae { .. }
-                                    | NetworkSecurity::Wpa3Transition { .. } => {
+                                    SecurityKind::Wpa2
+                                    | SecurityKind::Wpa3Sae
+                                    | SecurityKind::Wpa3Transition => {
                                         let prompt = PskConnectionPrompt::new(
                                             network.clone(),
                                             ctx.wifi_daemon.clone().unwrap(),
@@ -138,6 +140,9 @@ impl Component for WifiState {
                                         StateResult::Command(StateCommand::Prompt(
                                             PromptState::PskConnect(prompt),
                                         ))
+                                    }
+                                    SecurityKind::Enterprise | SecurityKind::Unsupported => {
+                                        StateResult::Consumed
                                     }
                                 }
                             } else {
@@ -153,7 +158,7 @@ impl Component for WifiState {
                             if let Some(network) = net_ctx.networks.get(self.network_cursor.index) {
                                 if network.flags.contains(NetworkFlags::KNOWN) {
                                     return StateResult::Command(StateCommand::NetworkAction(
-                                        NetworkAction::Wifi(WifiAction::Forget(network.clone())),
+                                        NetworkAction::Wifi(WifiAction::Forget(network.id.clone())),
                                     ));
                                 }
                                 StateResult::Consumed

@@ -16,7 +16,7 @@ use tokio::sync::RwLock;
 use crate::{
     error::ManndError,
     netlink::NlRouterWrapper,
-    store::{NetworkInfo, WgMeta, WpaState},
+    store::{NetworkId, NetworkProfile, NetworkSummary, WgMeta, WpaState},
     systemd::systemctl::is_service_active,
     wireguard::network::Wireguard,
     wireless::{
@@ -178,10 +178,21 @@ impl Controller {
     }
 
     #[instrument(err, skip_all)]
-    pub async fn connect_network(&self, network: &NetworkInfo) -> Result<(), ManndError> {
+    pub async fn connect_network(&self, profile: &NetworkProfile) -> Result<(), ManndError> {
         dispatch_wifi!(&self.wifi,
-        iwd => iwd.connect_network(network).await,
-        wpa => wpa.connect_network(network).await,
+        iwd => iwd.connect_network(profile).await,
+        wpa => wpa.connect_network(profile).await,
+        {
+            tracing::error!("No wireless daemon found.");
+            Ok(())
+        })
+    }
+
+    #[instrument(err, skip_all)]
+    pub async fn connect_known(&self, id: &NetworkId) -> Result<(), ManndError> {
+        dispatch_wifi!(&self.wifi,
+        iwd => iwd.connect_known(id).await,
+        wpa => wpa.connect_known(id).await,
         {
             tracing::error!("No wireless daemon found.");
             Ok(())
@@ -202,10 +213,10 @@ impl Controller {
     }
 
     #[instrument(err, skip_all)]
-    pub async fn remove_network(&self, network: &NetworkInfo) -> Result<(), ManndError> {
+    pub async fn remove_network(&self, id: &NetworkId) -> Result<(), ManndError> {
         dispatch_wifi!(&self.wifi,
-            iwd => iwd.forget_network(network).await,
-            wpa => wpa.forget_network(network).await,
+            iwd => iwd.forget_network(id).await,
+            wpa => wpa.forget_network(id).await,
             Ok(())
         )
     }
@@ -239,7 +250,7 @@ impl Controller {
 // get information
 impl Controller {
     #[instrument(err, skip(self))]
-    pub async fn get_networks(&mut self) -> Result<Vec<NetworkInfo>, ManndError> {
+    pub async fn get_networks(&mut self) -> Result<Vec<NetworkSummary>, ManndError> {
         dispatch_wifi!(&mut self.wifi,
             iwd => iwd.get_networks().await,
             wpa => wpa.get_networks().await,

@@ -48,6 +48,8 @@ pub enum ManndError {
     DeviceNotFound(String),
     #[error("Security type is invalid!")]
     InvalidSecurityType,
+    #[error("Security type '{0}' is not supported")]
+    UnsupportedSecurity(crate::store::SecurityKind),
 
     #[error("File not found: {0}")]
     FileNotFound(String),
@@ -66,8 +68,6 @@ pub enum ManndError {
     #[error("Freedesktop Error from Zbus: {0}")]
     ZbusFreedesktop(#[from] zbus::fdo::Error),
 
-    #[error("Error while building network info struct: {0}")]
-    NetworkInfoBuilder(#[from] crate::store::NetworkInfoBuilderError),
     #[error("Error while building wpa policy override struct: {0}")]
     WpaNetworkPolicyOverrideBuilder(#[from] crate::store::WpaNetworkPolicyOverrideBuilderError),
     #[error("Invalid password length")]
@@ -130,7 +130,7 @@ where
     P: Debug + Send + Sync + 'static,
 {
     fn from(err: neli::err::RouterError<T, P>) -> Self {
-        ManndError::NeliRouter(Box::new(err))
+        Self::NeliRouter(Box::new(err))
     }
 }
 

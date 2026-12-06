@@ -1,6 +1,6 @@
 use crate::{
     controller::WifiDaemonType,
-    store::{NetworkInfo, WgMeta},
+    store::{NetworkId, NetworkProfile, NetworkSummary, WgMeta},
     wireless::wpa_supplicant::WpaInterface,
 };
 use serde::{Deserialize, Serialize};
@@ -18,10 +18,10 @@ pub enum NetworkAction {
 pub enum WifiAction {
     Scan,
     GetNetworks,
-    Connect(NetworkInfo),
-    ConnectKnown(NetworkInfo),
+    Connect(NetworkProfile),
+    ConnectKnown(NetworkId),
     Disconnect,
-    Forget(NetworkInfo),
+    Forget(NetworkId),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -45,7 +45,7 @@ pub enum NetworkState {
     Busy,
 
     // wifi
-    SetNetworks(Vec<NetworkInfo>),
+    SetNetworks(Vec<NetworkSummary>),
     SetInterfaces(Vec<String>),
 
     // wpa
@@ -71,9 +71,9 @@ pub struct Started(pub Process);
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Success {
     Generic,
-    Connected(NetworkInfo),
+    Connected(NetworkId),
     Disconnected,
-    ForgotNetwork(NetworkInfo),
+    ForgotNetwork(NetworkId),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

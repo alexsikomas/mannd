@@ -1,7 +1,10 @@
 use mannd::{
     controller::WifiDaemonType,
     state::messages::{NetworkAction, WifiAction, WpaAction},
-    store::{NetworkInfo, NetworkSecurity, PmfMode, SaePwe},
+    store::{
+        NetworkOptions, NetworkProfile, NetworkSummary, PmfMode, SaePwe, Secret, SecurityKind,
+        WifiCredentials,
+    },
     wireless::wpa_supplicant::WpaInterface,
 };
 
@@ -80,7 +83,7 @@ pub struct PskAdvInput {
 
 #[derive(Debug)]
 pub struct PskConnectionPrompt {
-    pub network: NetworkInfo,
+    pub network: NetworkSummary,
     pub daemon: WifiDaemonType,
     pub password: TextInput,
     pub show_password: bool,
@@ -90,24 +93,14 @@ pub struct PskConnectionPrompt {
 }
 
 impl PskConnectionPrompt {
-    pub fn new(network: NetworkInfo, daemon: WifiDaemonType) -> Self {
+    pub fn new(network: NetworkSummary, daemon: WifiDaemonType) -> Self {
         let mut advanced = PskAdvInput::default();
-        if let Some(bssid) = &network.bssid {
+        if let Some(bssid) = &network.id.pinned_bssid {
             advanced.bssid = TextInput::with_value(bssid);
         }
 
-        if !network.bssid_blacklist.is_empty() {
-            advanced.bssid_blacklist = TextInput::with_value(network.bssid_blacklist.join(", "));
-        }
-
-        advanced.pmf = network.pmf.clone();
-
-        if let NetworkSecurity::Wpa3Sae { pwe, .. } = &network.security {
-            advanced.sae_pwe = pwe.clone();
-        }
-
         let select = SelectableList::new(PskPromptField::get_fields(
-            matches!(network.security, NetworkSecurity::Wpa3Sae { .. }),
+            network.id.security == SecurityKind::Wpa3Sae,
             false,
             &daemon,
         ));
@@ -194,49 +187,34 @@ impl PskConnectionPrompt {
         Self::cycle_option(&mut self.advanced_inputs.sae_pwe, &opts, forward);
     }
 
-    fn apply_password(&self, network: &mut NetworkInfo) {
-        match &mut network.security {
-            NetworkSecurity::Wpa2 { passphrase } => {
-                *passphrase = self.password.value.clone();
-            }
-            NetworkSecurity::Wpa2Hex { psk_hex } => {
-                *psk_hex = self.password.value.clone();
-            }
-            NetworkSecurity::Wpa3Sae { password, .. } => {
-                *password = self.password.value.clone();
-            }
-            NetworkSecurity::Wpa3Transition { password } => {
-                *password = self.password.value.clone();
-            }
-            _ => {}
-        }
-    }
+    fn build_profile(&self) -> NetworkProfile {
+        let mut id = self.network.id.clone();
+        let mut options = NetworkOptions::default();
 
-    fn apply_advanced(&self, network: &mut NetworkInfo) {
-        if !matches!(self.daemon, WifiDaemonType::Wpa) {
-            return;
+        if matches!(self.daemon, WifiDaemonType::Wpa) {
+            let bssid = self.advanced_inputs.bssid.value.trim();
+            id = id.with_pinned_bssid((!bssid.is_empty()).then(|| bssid.to_string()));
+            options.bssid_blacklist = self
+                .advanced_inputs
+                .bssid_blacklist
+                .value
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            options.pmf = self.advanced_inputs.pmf.clone();
+            if id.security == SecurityKind::Wpa3Sae {
+                options.sae_pwe = self.advanced_inputs.sae_pwe.clone();
+            }
         }
 
-        let bssid = self.advanced_inputs.bssid.value.trim();
-        network.bssid = if bssid.is_empty() {
-            None
-        } else {
-            Some(bssid.to_string())
+        let credentials = match id.security {
+            SecurityKind::Open | SecurityKind::Owe => WifiCredentials::None,
+            _ => WifiCredentials::Passphrase(Secret::new(self.password.value.clone())),
         };
-        network.bssid_blacklist = self
-            .advanced_inputs
-            .bssid_blacklist
-            .value
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(ToString::to_string)
-            .collect::<Vec<String>>();
 
-        network.pmf = self.advanced_inputs.pmf.clone();
-        if let NetworkSecurity::Wpa3Sae { pwe, .. } = &mut network.security {
-            *pwe = self.advanced_inputs.sae_pwe.clone();
-        }
+        NetworkProfile::new(id, credentials, options)
     }
 }
 
@@ -329,11 +307,9 @@ impl Component for PskConnectionPrompt {
             }
             KeyAction::Enter => match selected {
                 PskPromptField::Connect => {
-                    let mut network = self.network.clone();
-                    self.apply_password(&mut network);
-                    self.apply_advanced(&mut network);
+                    let profile = self.build_profile();
                     return StateResult::Command(StateCommand::NetworkAction(NetworkAction::Wifi(
-                        WifiAction::Connect(network),
+                        WifiAction::Connect(profile),
                     )));
                 }
                 PskPromptField::Back => {
@@ -344,7 +320,7 @@ impl Component for PskConnectionPrompt {
                 }
                 PskPromptField::AdvancedToggle => {
                     self.advanced_open = !self.advanced_open;
-                    let is_wpa3 = matches!(self.network.security, NetworkSecurity::Wpa3Sae { .. });
+                    let is_wpa3 = self.network.id.security == SecurityKind::Wpa3Sae;
                     let previous = self.select.selected().cloned();
 
                     self.select.items =
