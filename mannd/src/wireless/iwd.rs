@@ -38,7 +38,7 @@ pub struct Iwd {
 
 impl WifiBackend for Iwd {
     #[instrument(err, skip(self))]
-    async fn scan_networks(&self) -> Result<Option<SignalStream<'static>>, ManndError> {
+    async fn scan_networks(&self) -> Result<SignalStream<'static>, ManndError> {
         let props_proxy = proxy(&self.conn, IWD_SERVICE, self.path.as_ref(), PROPS_IFACE).await?;
         // Subscribe before triggering the scan so a fast completion signal isn't missed.
         let stream = props_proxy.receive_signal("PropertiesChanged").await?;
@@ -51,18 +51,18 @@ impl WifiBackend for Iwd {
         )
         .await?;
         if get_prop_from_proxy::<bool>(&station, "Scanning").await? {
-            return Ok(Some(stream));
+            return Ok(stream);
         }
 
         match station.call::<_, _, ()>("Scan", &()).await {
-            Ok(()) => Ok(Some(stream)),
+            Ok(()) => Ok(stream),
             Err(zbus::Error::MethodError(name, _, _))
                 if matches!(
                     name.as_str(),
                     "net.connman.iwd.InProgress" | "net.connman.iwd.Busy"
                 ) =>
             {
-                Ok(Some(stream))
+                Ok(stream)
             }
             Err(e) => Err(e.into()),
         }

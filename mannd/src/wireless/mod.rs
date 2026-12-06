@@ -13,7 +13,7 @@ pub mod wpa_supplicant;
 
 #[allow(async_fn_in_trait)]
 pub trait WifiBackend {
-    async fn scan_networks(&self) -> Result<Option<SignalStream<'static>>, ManndError>;
+    async fn scan_networks(&self) -> Result<SignalStream<'static>, ManndError>;
     async fn get_networks(
         &self,
         saved: &[NetworkProfile],

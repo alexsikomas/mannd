@@ -162,7 +162,7 @@ impl Controller {
     }
 
     #[instrument(err, skip_all)]
-    pub async fn scan(&self) -> Result<Option<SignalStream<'static>>, ManndError> {
+    pub async fn scan(&self) -> Result<SignalStream<'static>, ManndError> {
         dispatch_wifi!(&self.wifi, |b| b.scan_networks().await)
     }
 

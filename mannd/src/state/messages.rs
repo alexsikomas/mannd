@@ -41,38 +41,15 @@ pub enum WpaAction {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum NetworkState {
     SetCapabilities(Capability),
-    /// Sent to a client that connects while another one is being served
     Busy,
-
-    // wifi
     SetNetworks(Vec<NetworkSummary>),
-    SetInterfaces(Vec<String>),
-
-    // wpa
     SetWpaInterfaces(Vec<WpaInterface>),
-
-    // wireguard
-    SetWireguardInfo {
-        names: Vec<String>,
-        active: bool,
-    },
-
-    // FUTURE: NETWORKD
-    // SetNetworkdFiles(Vec<PathBuf>),
-    Start(Started),
-    Success(Success),
-    Failed(Failure),
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Started(pub Process);
-
-#[derive(Debug, Serialize, Deserialize)]
-pub enum Success {
-    Generic,
+    SetWireguardInfo { names: Vec<String>, active: bool },
+    Started(Process),
     Connected(NetworkId),
     Disconnected,
     ForgotNetwork(NetworkId),
+    Failed { process: Process, reason: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -82,27 +59,10 @@ pub enum Process {
     Generic,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Failure {
-    pub process: Process,
-    pub reason: String,
-}
-
-impl Failure {
-    pub fn new(process: Process, reason: impl Into<String>) -> Self {
-        Self {
-            process,
-            reason: reason.into(),
-        }
-    }
-}
-
-// determines what options will be visible/selectable
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Capability {
     pub wifi_daemon: Option<WifiDaemonType>,
     pub networkd_active: bool,
-    // installed, wg-mannd interface active
     pub wireguard: WireguardCapability,
 }
 
@@ -110,17 +70,3 @@ pub struct Capability {
 pub struct WireguardCapability {
     pub installed: bool,
 }
-
-// /// For connecting to APs used by wpa and iwd
-// #[derive(Builder, Debug, Serialize, Deserialize, Clone)]
-// pub struct ApConnectInfo {
-//     pub ssid: String,
-//     pub security: Security,
-//     pub credentials: Credentials,
-// }
-//
-// #[derive(Debug, Clone, Serialize, Deserialize)]
-// pub enum Credentials {
-//     Password(String),
-//     // Eap(EapInfo),
-// }

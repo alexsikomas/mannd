@@ -37,7 +37,7 @@ pub struct WpaSupplicant {
 }
 
 impl WifiBackend for WpaSupplicant {
-    async fn scan_networks(&self) -> Result<Option<SignalStream<'static>>, ManndError> {
+    async fn scan_networks(&self) -> Result<SignalStream<'static>, ManndError> {
         let iface_proxy = proxy(
             &self.conn,
             WPA_SERVICE,
@@ -49,14 +49,14 @@ impl WifiBackend for WpaSupplicant {
         let stream = iface_proxy.receive_signal("ScanDone").await?;
 
         if get_prop_from_proxy::<bool>(&iface_proxy, "Scanning").await? {
-            return Ok(Some(stream));
+            return Ok(stream);
         }
 
         let mut dict: HashMap<&str, OwnedVariant> = HashMap::new();
         dict.insert("Type", Variant::new("active").try_to_owned()?);
         iface_proxy.call::<_, _, ()>("Scan", &dict).await?;
 
-        Ok(Some(stream))
+        Ok(stream)
     }
 
     #[instrument(err, skip(self, saved))]

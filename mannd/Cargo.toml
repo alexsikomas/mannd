@@ -14,7 +14,6 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-tokio-stream = "0.1.17"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy", "service", "object-manager"] }

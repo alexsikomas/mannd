@@ -18,13 +18,12 @@ use mannd::{
     error::ManndError,
     state::{
         actor::NetworkActor,
-        messages::{Failure, NetworkAction, NetworkState, Process, Started, WifiAction},
+        messages::{NetworkAction, NetworkState},
     },
     store::ManndStore,
     utils::setup_logging,
     wireless::wifi_config::WifiConfig,
 };
-use postcard::to_stdvec_cobs;
 use std::{
     error::Error,
     fs::{self, Permissions},
@@ -39,6 +38,7 @@ use std::{
 use tokio::{
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
+    sync::{mpsc, oneshot},
 };
 use tokio_util::{
     bytes::{Bytes, BytesMut},
@@ -64,7 +64,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("{e}");
-            //stderr may be gone if frontend died
+            // stderr may be gone if frontend died
             let _ = writeln!(io::stderr(), "mannd-socket: {e}");
             ExitCode::FAILURE
         }
@@ -84,12 +84,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let socket = UnixSocketGuard::new(UNIX_SOCK_PATH, ctx.uid).await?;
     let loaded = ManndStore::open(&ctx)?;
     let wifi_config = WifiConfig::load_or_default(&ctx)?;
-    let mut actor = NetworkActor::new(loaded, wifi_config).await?;
+    let actor = NetworkActor::new(loaded, wifi_config).await?;
+
+    let (action_tx, action_rx) = mpsc::channel(32);
+    let (state_tx, mut state_rx) = mpsc::channel(32);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let actor_task = tokio::spawn(actor.run(action_rx, state_tx, shutdown_rx));
 
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
 
-    // non reseting timeout
     let connect_deadline = tokio::time::sleep(SPAWN_CONNECT_TIMEOUT);
     tokio::pin!(connect_deadline);
 
@@ -97,7 +101,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let mut served = false;
 
     let res = loop {
-        // client disconnect whilst life tied to it
         if args.spawned && served && client.is_none() {
             info!("Spawned backend exiting after client disconnect");
             break Ok(());
@@ -116,51 +119,47 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     let _ = send_state(&mut new_client, &NetworkState::Busy).await;
                     continue;
                 }
-
-                // may have launched before iwd/wpa, so check again
-                if actor.controller.get_wifi_daemon_type().is_none() {
-                    actor.controller.connect_wifi_adapter().await;
-                }
                 client = Some(new_client);
             }
             frame = next_frame(&mut client) => {
-                let keep = match (decode_action(frame), client.as_mut()) {
-                    (Some(action), Some(client)) => {
+                match decode_action(frame) {
+                    Some(action) => {
                         served = true;
-                        dispatch(&mut actor, client, action).await
+                        if action_tx.send(action).await.is_err() {
+                            break Ok(());
+                        }
                     }
-                    _ => false,
-                };
-                if !keep {
-                    client = None;
+                    None => client = None,
                 }
             }
-            Some(msg) = actor.signal_manager.recv() => {
-                if let Some(action) = actor.handle_signal(msg)
-                    && let Some(current) = client.as_mut()
-                    && !dispatch(&mut actor, current, action).await
+            // Always drain actor output even when detached so the actor task never blocks.
+            state = state_rx.recv() => {
+                let Some(state) = state else { break Ok(()); };
+                if let Some(current) = client.as_mut()
+                    && let Err(e) = send_state(current, &state).await
                 {
+                    info!("Could not write to the client, dropping it: {e}");
                     client = None;
                 }
             }
             _ = sigint.recv() => break Ok(()),
             _ = sigterm.recv() => break Ok(()),
-            // branch guard so others can win
             () = &mut connect_deadline, if args.spawned && !served && client.is_none() => {
-                    info!("Timed out waiting for the frontend to connect, exiting.");
-                    break Ok(());
-                }
+                info!("Timed out waiting for the frontend to connect, exiting.");
+                break Ok(());
+            }
         }
     };
 
     info!("Shutting down...");
     drop(client);
-    actor.controller.exit().await;
+    drop(shutdown_tx);
+    drop(action_tx);
+    let _ = actor_task.await;
 
     Ok(res?)
 }
 
-/// The next frame of the client, never resolving while there is none
 async fn next_frame(client: &mut Option<Client>) -> Option<io::Result<BytesMut>> {
     match client {
         Some(client) => client.next().await,
@@ -168,12 +167,11 @@ async fn next_frame(client: &mut Option<Client>) -> Option<io::Result<BytesMut>>
     }
 }
 
-/// `None` means the client should be dropped (disconnect/unreadable)
 fn decode_action(frame: Option<io::Result<BytesMut>>) -> Option<NetworkAction> {
-    let mut frame = match frame {
+    let frame = match frame {
         Some(Ok(frame)) => frame,
         Some(Err(e)) => {
-            tracing::warn!("Could not read from the client, dropping it. {e}");
+            tracing::warn!("Could not read from the client, dropping it: {e}");
             return None;
         }
         None => {
@@ -182,42 +180,13 @@ fn decode_action(frame: Option<io::Result<BytesMut>>) -> Option<NetworkAction> {
         }
     };
 
-    postcard::from_bytes_cobs(&mut frame)
-        .inspect_err(|e| tracing::warn!("Could not decode a client frame, dropping it. {e}"))
+    postcard::from_bytes(&frame)
+        .inspect_err(|e| tracing::warn!("Could not decode a client frame, dropping it: {e}"))
         .ok()
 }
 
-/// Runs `action` and reports the outcome, returning false once the client
-/// can no longer be written to
-async fn dispatch(actor: &mut NetworkActor, client: &mut Client, action: NetworkAction) -> bool {
-    if matches!(
-        action,
-        NetworkAction::Wifi(WifiAction::Connect(_) | WifiAction::ConnectKnown(_))
-    ) && let Err(e) =
-        send_state(client, &NetworkState::Start(Started(Process::WifiConnect))).await
-    {
-        info!("Could not write to the client, dropping it. {e}");
-        return false;
-    }
-
-    let states = actor.handle_action(action).await.unwrap_or_else(|e| {
-        vec![NetworkState::Failed(Failure::new(
-            Process::Generic,
-            e.to_string(),
-        ))]
-    });
-
-    for state in &states {
-        if let Err(e) = send_state(client, state).await {
-            info!("Could not write to the client, dropping it. {e}");
-            return false;
-        }
-    }
-    true
-}
-
 async fn send_state(client: &mut Client, state: &NetworkState) -> io::Result<()> {
-    match to_stdvec_cobs(state) {
+    match postcard::to_allocvec(state) {
         Ok(bytes) => client.send(Bytes::from(bytes)).await,
         Err(e) => {
             tracing::error!("Could not serialise NetworkState: {e}");
@@ -237,7 +206,7 @@ impl UnixSocketGuard {
             return Err(ManndError::AlreadyRunning);
         }
 
-        // nobody is listening, anything left here is stale
+        // Nobody is listening, so anything left at this path is stale.
         let _ = fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
         chown(path, Some(uid), None)?;

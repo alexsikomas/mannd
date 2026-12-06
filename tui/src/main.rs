@@ -5,7 +5,7 @@ use mannd::{
     state::messages::{Capability, NetworkAction, NetworkState},
     utils::setup_logging,
 };
-use postcard::{from_bytes_cobs, to_stdvec_cobs};
+use postcard::{from_bytes, to_allocvec};
 use std::{
     error::Error,
     io::ErrorKind,
@@ -151,12 +151,13 @@ fn daemon_bin() -> PathBuf {
 /// that the daemon is alive and free for current client
 async fn handshake(stream: UnixStream) -> Result<(Backend, Capability), ManndError> {
     let mut backend = Framed::new(stream, LengthDelimitedCodec::new());
-    let request = to_stdvec_cobs(&NetworkAction::GetCapabilities)?;
-    let _ = backend.send(Bytes::from(request)).await;
+    let request = to_allocvec(&NetworkAction::GetCapabilities)?;
+    backend.send(Bytes::from(request)).await?;
 
     let reply = timeout(HANDSHAKE_TIMEOUT, async {
         while let Some(frame) = backend.next().await {
-            match from_bytes_cobs::<NetworkState>(&mut frame?)? {
+            let frame = frame?;
+            match from_bytes::<NetworkState>(&frame)? {
                 NetworkState::SetCapabilities(caps) => return Ok(caps),
                 NetworkState::Busy => {
                     return Err(ManndError::ConnectionFailed(

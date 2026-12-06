@@ -1,4 +1,4 @@
-use postcard::{from_bytes_cobs, to_stdvec_cobs};
+use postcard::{from_bytes, to_allocvec};
 use ratatui::{DefaultTerminal, layout::Rect};
 use tokio_util::{
     bytes::Bytes,
@@ -15,9 +15,7 @@ use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, EventStream}
 use futures::{SinkExt, StreamExt};
 use mannd::{
     error::ManndError,
-    state::messages::{
-        Capability, Failure, NetworkAction, NetworkState, Process, Started, Success,
-    },
+    state::messages::{Capability, NetworkAction, NetworkState, Process},
     store::NetworkSummary,
     wireless::{common::NetworkFlags, wpa_supplicant::WpaInterface},
 };
@@ -104,11 +102,11 @@ impl App {
                         .map_err(|_| lost_connection())?;
                 }
                 frame = self.backend.next() => {
-                    let Some(Ok(mut frame)) = frame else {
+                    let Some(Ok(frame)) = frame else {
                         return Err(lost_connection());
                     };
-                    let msg = from_bytes_cobs::<NetworkState>(&mut frame)?;
-                    if let Some(cmd) = handle_state_update(&mut state, &mut ui, msg).await {
+                    let msg = from_bytes::<NetworkState>(&frame)?;
+                    if let Some(cmd) = handle_state_update(&mut state, &mut ui, msg) {
                         ui.process_commands([cmd], &state.caps);
                     }
                     state.redraw = true;
@@ -135,25 +133,16 @@ fn lost_connection() -> ManndError {
     ManndError::ConnectionFailed("Lost connection to the mannd daemon".into())
 }
 
-async fn handle_state_update(
+fn handle_state_update(
     state: &mut AppState,
     ui: &mut UiState,
     msg: NetworkState,
 ) -> Option<StateCommand> {
     match msg {
         NetworkState::SetNetworks(aps) => {
-            if let View::Wifi(wifi_state) = &mut ui.current_view {
-                state.net_ctx.networks = aps;
-                if state.net_ctx.networks.is_empty() {
-                    wifi_state.network_cursor.index = 0;
-                } else {
-                    wifi_state.network_cursor.index = wifi_state
-                        .network_cursor
-                        .index
-                        .min(state.net_ctx.networks.len() - 1);
-                }
-                wifi_state.refresh_available_actions(&state.net_ctx.networks);
-            }
+            state.net_ctx.networks = aps;
+            sync_wifi_view(state, ui);
+            ui.remove_general_prompts();
         }
         NetworkState::SetWireguardInfo { names, active } => {
             state.net_ctx.wg_ctx = WireguardContext { names, active };
@@ -161,40 +150,8 @@ async fn handle_state_update(
         NetworkState::SetWpaInterfaces(ifaces) => {
             state.net_ctx.wpa_interfaces = Some(ifaces);
         }
-        NetworkState::Start(started) => return handle_start(state, ui, started),
-        NetworkState::Success(succeeded) => return handle_success(state, ui, succeeded),
-        NetworkState::Failed(failure) => return handle_failure(state, ui, failure),
-        _ => {}
-    }
-    None
-}
-
-fn handle_start(_state: &mut AppState, ui: &mut UiState, started: Started) -> Option<StateCommand> {
-    match started {
-        Started(Process::WifiConnect) => {
-            ui.should_block = true;
-            Some(StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
-                "Connecting...".to_string(),
-                PopupType::General,
-            ))))
-        }
-        Started(Process::WifiScan) => Some(StateCommand::Prompt(PromptState::Info(
-            InfoPrompt::new("Scanning...".to_string(), PopupType::General),
-        ))),
-        _ => None,
-    }
-}
-
-fn handle_success(
-    state: &mut AppState,
-    ui: &mut UiState,
-    succeeded: Success,
-) -> Option<StateCommand> {
-    match succeeded {
-        Success::Generic => {
-            ui.should_block = false;
-        }
-        Success::Connected(id) => {
+        NetworkState::Started(process) => return handle_start(ui, &process),
+        NetworkState::Connected(id) => {
             ui.should_block = false;
             for net in &mut state.net_ctx.networks {
                 net.flags.remove(NetworkFlags::CONNECTED);
@@ -216,8 +173,10 @@ fn handle_success(
                 net.flags |= NetworkFlags::CONNECTED | NetworkFlags::KNOWN;
                 state.net_ctx.networks.insert(0, net);
             }
+            sync_wifi_view(state, ui);
+            return Some(StateCommand::ClearPrompts);
         }
-        Success::Disconnected => {
+        NetworkState::Disconnected => {
             if let Some(found) = state
                 .net_ctx
                 .networks
@@ -226,8 +185,10 @@ fn handle_success(
             {
                 found.flags &= !NetworkFlags::CONNECTED;
             }
+            sync_wifi_view(state, ui);
+            return Some(StateCommand::ClearPrompts);
         }
-        Success::ForgotNetwork(id) => {
+        NetworkState::ForgotNetwork(id) => {
             if let Some(found) = state.net_ctx.networks.iter().position(|net| net.id == id) {
                 if state.net_ctx.networks[found]
                     .flags
@@ -239,9 +200,24 @@ fn handle_success(
                     state.net_ctx.networks.remove(found);
                 }
             }
+            sync_wifi_view(state, ui);
+            return Some(StateCommand::ClearPrompts);
         }
+        NetworkState::Failed { process, reason } => {
+            if !matches!(process, Process::WifiScan) {
+                ui.should_block = false;
+            }
+            return Some(StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
+                reason,
+                PopupType::Error,
+            ))));
+        }
+        NetworkState::SetCapabilities(_) | NetworkState::Busy => {}
     }
+    None
+}
 
+fn sync_wifi_view(state: &AppState, ui: &mut UiState) {
     if let View::Wifi(wifi_state) = &mut ui.current_view {
         if state.net_ctx.networks.is_empty() {
             wifi_state.network_cursor.index = 0;
@@ -253,22 +229,23 @@ fn handle_success(
         }
         wifi_state.refresh_available_actions(&state.net_ctx.networks);
     }
-
-    Some(StateCommand::ClearPrompts)
 }
 
-fn handle_failure(
-    _state: &mut AppState,
-    ui: &mut UiState,
-    failed: Failure,
-) -> Option<StateCommand> {
-    if !matches!(failed.process, Process::WifiScan) {
-        ui.should_block = false;
+fn handle_start(ui: &mut UiState, process: &Process) -> Option<StateCommand> {
+    match process {
+        Process::WifiConnect => {
+            ui.should_block = true;
+            Some(StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
+                "Connecting...".to_string(),
+                PopupType::General,
+            ))))
+        }
+        Process::WifiScan => Some(StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
+            "Scanning...".to_string(),
+            PopupType::General,
+        )))),
+        Process::Generic => None,
     }
-    Some(StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
-        failed.reason,
-        PopupType::Error,
-    ))))
 }
 
 async fn handle_app_action(
@@ -278,7 +255,7 @@ async fn handle_app_action(
     net_tx: &Sender<Vec<u8>>,
 ) {
     match action {
-        AppAction::Network(action) => match to_stdvec_cobs(&action) {
+        AppAction::Network(action) => match to_allocvec(&action) {
             Ok(res) => {
                 let _ = net_tx.send(res).await;
             }
@@ -348,7 +325,11 @@ mod tests {
         ];
 
         let target_id = NetworkId::new("target-net", SecurityKind::Wpa2);
-        handle_success(&mut state, &mut ui, Success::Connected(target_id.clone()));
+        handle_state_update(
+            &mut state,
+            &mut ui,
+            NetworkState::Connected(target_id.clone()),
+        );
 
         assert!(!ui.should_block);
         assert_eq!(state.net_ctx.networks[0].id, target_id);
@@ -382,10 +363,10 @@ mod tests {
             summary("away-known", SecurityKind::Wpa2, NetworkFlags::KNOWN),
         ];
 
-        handle_success(
+        handle_state_update(
             &mut state,
             &mut ui,
-            Success::ForgotNetwork(NetworkId::new("nearby-known", SecurityKind::Wpa2)),
+            NetworkState::ForgotNetwork(NetworkId::new("nearby-known", SecurityKind::Wpa2)),
         );
         assert_eq!(state.net_ctx.networks.len(), 2);
         assert!(
@@ -394,10 +375,10 @@ mod tests {
                 .contains(NetworkFlags::KNOWN)
         );
 
-        handle_success(
+        handle_state_update(
             &mut state,
             &mut ui,
-            Success::ForgotNetwork(NetworkId::new("away-known", SecurityKind::Wpa2)),
+            NetworkState::ForgotNetwork(NetworkId::new("away-known", SecurityKind::Wpa2)),
         );
         assert_eq!(state.net_ctx.networks.len(), 1);
         assert_eq!(state.net_ctx.networks[0].id.ssid, "nearby-known");
@@ -416,7 +397,7 @@ mod tests {
 
         let pinned = NetworkId::new("home", SecurityKind::Wpa2)
             .with_pinned_bssid(Some("00:11:22:33:44:55".to_string()));
-        handle_success(&mut state, &mut ui, Success::Connected(pinned));
+        handle_state_update(&mut state, &mut ui, NetworkState::Connected(pinned));
 
         assert_eq!(state.net_ctx.networks.len(), 1);
         assert!(

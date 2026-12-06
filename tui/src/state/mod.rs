@@ -188,7 +188,7 @@ impl UiState {
         actions
     }
 
-    fn remove_general_prompts(&mut self) {
+    pub(crate) fn remove_general_prompts(&mut self) {
         self.prompt_stack.retain(|prompt| match prompt {
             PromptState::Info(info) => info.kind != PopupType::General,
             _ => true,
