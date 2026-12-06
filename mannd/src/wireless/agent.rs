@@ -4,10 +4,12 @@ use tokio::sync::RwLock;
 use tracing::info;
 use zbus::{DBusError, OwnedObjectPath, interface};
 
-#[derive(Debug)]
+use crate::store::Secret;
+
+#[derive(Debug, Default)]
 pub struct AgentState {
     pub username: Option<String>,
-    pub password: Option<String>,
+    pub password: Option<Secret>,
 }
 
 pub struct IwdAgent {
@@ -22,15 +24,6 @@ enum IwdAgentError {
 
 pub enum IwdAgentMsg {
     SetPassword(String),
-}
-
-impl Default for AgentState {
-    fn default() -> Self {
-        Self {
-            username: None,
-            password: None,
-        }
-    }
 }
 
 impl IwdAgent {
@@ -51,23 +44,17 @@ impl IwdAgent {
         writer.password = None;
     }
 
-    fn requestPassphrase(&self, _network: OwnedObjectPath) -> String {
+    fn requestPassphrase(&self, _network: OwnedObjectPath) -> Result<String, IwdAgentError> {
         info!("Passphrase has been requested");
-        self.state.try_read().map_or_else(
-            |_| {
-                tracing::error!("Error obtaining reading lock.");
-                String::new()
-            },
-            |reader| {
-                reader.password.as_ref().map_or_else(
-                    || {
-                        info!("Sending empty string because password is not set.");
-                        String::new()
-                    },
-                    Clone::clone,
-                )
-            },
-        )
+        let Ok(reader) = self.state.try_read() else {
+            tracing::error!("Error obtaining reading lock.");
+            return Err(IwdAgentError::Canceled);
+        };
+        reader
+            .password
+            .as_ref()
+            .map(|secret| secret.expose().to_string())
+            .ok_or(IwdAgentError::Canceled)
     }
 
     // EAP is not supported yet, so the requests below are turned down

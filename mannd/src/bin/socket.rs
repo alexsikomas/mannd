@@ -19,7 +19,7 @@ use mannd::{
     init_ctx,
     state::{
         actor::NetworkActor,
-        messages::{Failure, NetworkAction, NetworkState, Process},
+        messages::{Failure, NetworkAction, NetworkState, Process, Started, WifiAction},
     },
     utils::setup_logging,
 };
@@ -191,6 +191,16 @@ fn decode_action(frame: Option<io::Result<BytesMut>>) -> Option<NetworkAction> {
 /// Runs `action` and reports the outcome, returning false once the client
 /// can no longer be written to
 async fn dispatch(actor: &mut NetworkActor, client: &mut Client, action: NetworkAction) -> bool {
+    if matches!(
+        action,
+        NetworkAction::Wifi(WifiAction::Connect(_) | WifiAction::ConnectKnown(_))
+    ) && let Err(e) =
+        send_state(client, &NetworkState::Start(Started(Process::WifiConnect))).await
+    {
+        info!("Could not write to the client, dropping it. {e}");
+        return false;
+    }
+
     let states = actor.handle_action(action).await.unwrap_or_else(|e| {
         vec![NetworkState::Failed(Failure::new(
             Process::Generic,

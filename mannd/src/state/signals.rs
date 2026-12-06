@@ -10,14 +10,17 @@ pub struct SignalManager<'a> {
     pub signals: StreamMap<usize, SignalStream<'a>>,
     free_keys: Vec<usize>,
     next_key: usize,
+    scan_key: Option<usize>,
 }
 
 impl<'a> SignalManager<'a> {
+    #[must_use]
     pub fn new() -> Self {
         Self {
             signals: StreamMap::<usize, SignalStream<'a>>::new(),
             free_keys: vec![],
             next_key: 1,
+            scan_key: None,
         }
     }
 
@@ -31,9 +34,22 @@ impl<'a> SignalManager<'a> {
         key
     }
 
+    /// Replaces any active scan signal listener so concurrent scans don't pile up
+    pub fn set_scan(&mut self, stream: SignalStream<'a>) -> usize {
+        if let Some(prev) = self.scan_key.take() {
+            self.remove(prev);
+        }
+        let key = self.add(stream);
+        self.scan_key = Some(key);
+        key
+    }
+
     pub fn remove(&mut self, key: usize) {
         if self.signals.remove(&key).is_some() {
             self.free_keys.push(key);
+        }
+        if self.scan_key == Some(key) {
+            self.scan_key = None;
         }
     }
 
@@ -43,16 +59,16 @@ impl<'a> SignalManager<'a> {
 
     pub fn process_iwd_msg(&mut self, msg: (usize, Message)) -> Option<NetworkAction> {
         let body = msg.1.body();
-        let Ok((_, changed_properties, _)) =
+        let Ok((iface, changed_properties, _)) =
             body.deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
         else {
             return None;
         };
 
-        // stopped scanning
-        if changed_properties
-            .get("Scanning")
-            .is_some_and(|val| val.eq(&OwnedVariant::from(false)))
+        if iface == "net.connman.iwd.Station"
+            && changed_properties
+                .get("Scanning")
+                .is_some_and(|val| val.eq(&OwnedVariant::from(false)))
         {
             self.remove(msg.0);
             return Some(NetworkAction::Wifi(WifiAction::GetNetworks));
@@ -72,6 +88,12 @@ impl<'a> SignalManager<'a> {
             }
         }
         None
+    }
+}
+
+impl Default for SignalManager<'_> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

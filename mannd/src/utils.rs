@@ -375,7 +375,10 @@ mod tests {
             (SecurityKind::Wpa3Transition, "a".repeat(63)),
         ] {
             let creds = WifiCredentials::Passphrase(Secret::new(pass));
-            assert!(validate_credentials(security, &creds).is_ok(), "{security:?}");
+            assert!(
+                validate_credentials(security, &creds).is_ok(),
+                "{security:?}"
+            );
         }
 
         for (security, pass) in [
@@ -475,7 +478,9 @@ mod tests {
 
     #[test]
     fn validates_ssids_and_mac_addresses() {
-        assert!(validate_profile(&profile("home", SecurityKind::Open, WifiCredentials::None)).is_ok());
+        assert!(
+            validate_profile(&profile("home", SecurityKind::Open, WifiCredentials::None)).is_ok()
+        );
         assert!(matches!(
             validate_profile(&profile("  \t", SecurityKind::Open, WifiCredentials::None)),
             Err(ManndError::InvalidPropertyFormat(_))

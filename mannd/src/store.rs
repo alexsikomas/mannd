@@ -141,7 +141,6 @@ pub struct ApplicationState {
     pub saved_networks: Vec<NetworkProfile>,
 }
 
-
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct WpaState {
     /// Name of the last used interface, restored on the next startup
@@ -499,11 +498,7 @@ pub struct NetworkProfile {
 
 impl NetworkProfile {
     #[must_use]
-    pub const fn new(
-        id: NetworkId,
-        credentials: WifiCredentials,
-        options: NetworkOptions,
-    ) -> Self {
+    pub const fn new(id: NetworkId, credentials: WifiCredentials, options: NetworkOptions) -> Self {
         Self {
             id,
             credentials,
@@ -722,7 +717,11 @@ mod tests {
         let read = backup_db.begin_read().unwrap();
         let table = read.open_table(APPLICATION_TABLE).unwrap();
         assert_eq!(
-            table.get(APP_STATE_KEY.to_string()).unwrap().unwrap().value(),
+            table
+                .get(APP_STATE_KEY.to_string())
+                .unwrap()
+                .unwrap()
+                .value(),
             [0xff_u8, 0xff].as_slice()
         );
 

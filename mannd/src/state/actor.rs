@@ -61,7 +61,9 @@ impl NetworkActor {
                 let caps = Capability {
                     wifi_daemon,
                     networkd_active,
-                    wireguard: WireguardCapability { installed: wg_installed },
+                    wireguard: WireguardCapability {
+                        installed: wg_installed,
+                    },
                 };
                 state_send.push(NetworkState::SetCapabilities(caps));
             }
@@ -102,7 +104,7 @@ impl NetworkActor {
                 match self.controller.scan().await {
                     // the signal tells us when the results are ready
                     Ok(Some(scan_done)) => {
-                        self.signal_manager.add(scan_done);
+                        self.signal_manager.set_scan(scan_done);
                     }
                     Ok(None) => info!("[Wi-Fi]: A scan is already running"),
                     Err(e) => {
@@ -128,24 +130,21 @@ impl NetworkActor {
                     )));
                 }
             },
-            WifiAction::Connect(profile) => {
-                state_send.push(NetworkState::Start(Started(Process::WifiConnect)));
-                match self.controller.connect_network(profile).await {
-                    Ok(()) => {
-                        info!("Connection to network was successful");
-                        state_send.push(NetworkState::Success(Success::Connected(
-                            profile.id.clone(),
-                        )));
-                    }
-                    Err(e) => {
-                        tracing::error!(ssid = %profile.id.ssid, "[Wi-Fi]: Connection to network was not successful. {e}");
-                        state_send.push(NetworkState::Failed(Failure::new(
-                            Process::WifiConnect,
-                            e.to_string(),
-                        )));
-                    }
+            WifiAction::Connect(profile) => match self.controller.connect_network(profile).await {
+                Ok(()) => {
+                    info!("Connection to network was successful");
+                    state_send.push(NetworkState::Success(Success::Connected(
+                        profile.id.clone(),
+                    )));
                 }
-            }
+                Err(e) => {
+                    tracing::error!(ssid = %profile.id.ssid, "[Wi-Fi]: Connection to network was not successful. {e}");
+                    state_send.push(NetworkState::Failed(Failure::new(
+                        Process::WifiConnect,
+                        e.to_string(),
+                    )));
+                }
+            },
             WifiAction::ConnectKnown(id) => match self.controller.connect_known(id).await {
                 Ok(()) => {
                     state_send.push(NetworkState::Success(Success::Connected(id.clone())));
@@ -215,7 +214,8 @@ impl NetworkActor {
             WireguardAction::Toggle => {
                 if self.controller.is_wireguard_connected() {
                     if matches!(self.controller.remove_wireguard_iface().await, Ok(())) {}
-                } else if matches!(self.controller.start_wireguard().await, Ok(())) {}
+                } else if matches!(self.controller.start_wireguard().await, Ok(())) {
+                }
             }
         }
 

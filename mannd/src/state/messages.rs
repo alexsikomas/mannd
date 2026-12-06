@@ -35,7 +35,7 @@ pub enum WireguardAction {
 pub enum WpaAction {
     GetInterfaces,
     CreateInterface(String),
-    RemoveInterface(String)
+    RemoveInterface(String),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

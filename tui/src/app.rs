@@ -207,12 +207,7 @@ fn handle_success(
             for net in &mut state.net_ctx.networks {
                 net.flags.remove(NetworkFlags::CONNECTED);
             }
-            if let Some(found) = state
-                .net_ctx
-                .networks
-                .iter()
-                .position(|net| net.id == id)
-            {
+            if let Some(found) = state.net_ctx.networks.iter().position(|net| net.id == id) {
                 let mut net = state.net_ctx.networks.remove(found);
                 net.flags |= NetworkFlags::CONNECTED | NetworkFlags::KNOWN;
                 state.net_ctx.networks.insert(0, net);
@@ -229,12 +224,7 @@ fn handle_success(
             }
         }
         Success::ForgotNetwork(id) => {
-            if let Some(found) = state
-                .net_ctx
-                .networks
-                .iter()
-                .position(|net| net.id == id)
-            {
+            if let Some(found) = state.net_ctx.networks.iter().position(|net| net.id == id) {
                 if state.net_ctx.networks[found]
                     .flags
                     .contains(NetworkFlags::NEARBY)
@@ -260,7 +250,7 @@ fn handle_success(
         wifi_state.refresh_available_actions(&state.net_ctx.networks);
     }
 
-    return Some(StateCommand::ClearPrompts);
+    Some(StateCommand::ClearPrompts)
 }
 
 fn handle_failure(
@@ -284,14 +274,12 @@ async fn handle_app_action(
     net_tx: &Sender<Vec<u8>>,
 ) {
     match action {
-        AppAction::Network(action) => {
-            match to_stdvec_cobs(&action) {
-                Ok(res) => {
-                    let _ = net_tx.send(res).await;
-                }
-                Err(e) => tracing::error!("Failed to serialize network action: {e}"),
+        AppAction::Network(action) => match to_stdvec_cobs(&action) {
+            Ok(res) => {
+                let _ = net_tx.send(res).await;
             }
-        }
+            Err(e) => tracing::error!("Failed to serialize network action: {e}"),
+        },
         AppAction::AddPrompt(prompt) => {
             ui.prompt_stack.push(prompt);
         }
@@ -308,6 +296,7 @@ pub enum AppAction {
     Exit,
 }
 
+#[derive(Default)]
 pub struct NetworkContext {
     pub networks: Vec<NetworkSummary>,
     pub wpa_interfaces: Option<Vec<WpaInterface>>,
@@ -332,17 +321,6 @@ impl WireguardContext {
             .get(index)
             .zip(self.meta.get(index))
             .map(|(name, meta)| (name.as_str(), meta))
-    }
-}
-
-impl Default for NetworkContext {
-    fn default() -> Self {
-        Self {
-            networks: vec![],
-            wpa_interfaces: None,
-            wg_ctx: WireguardContext::default(),
-            netd_files: vec![],
-        }
     }
 }
 
@@ -420,7 +398,11 @@ mod tests {
             Success::ForgotNetwork(NetworkId::new("nearby-known", SecurityKind::Wpa2)),
         );
         assert_eq!(state.net_ctx.networks.len(), 2);
-        assert!(!state.net_ctx.networks[0].flags.contains(NetworkFlags::KNOWN));
+        assert!(
+            !state.net_ctx.networks[0]
+                .flags
+                .contains(NetworkFlags::KNOWN)
+        );
 
         handle_success(
             &mut state,

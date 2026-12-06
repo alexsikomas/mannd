@@ -8,20 +8,24 @@ use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
     sync::Arc,
+    time::Duration,
 };
 
+use futures::StreamExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tokio::time::timeout;
 use tracing::instrument;
 use zbus::{
-    Connection, DynamicType, ObjectPath, OwnedObjectPath, OwnedVariant, Proxy, Type, Variant, names::MemberName, proxy::SignalStream
+    Connection, DynamicType, ObjectPath, OwnedObjectPath, OwnedVariant, Proxy, Type, Variant,
+    names::MemberName, proxy::SignalStream,
 };
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 use crate::{
     error::ManndError,
     modify_state,
-    store::{
-        NetworkId, NetworkProfile, NetworkSummary, SecurityKind, WifiCredentials, WpaState,
-    },
+    store::{NetworkId, NetworkProfile, NetworkSummary, SecurityKind, WifiCredentials, WpaState},
     utils::{list_interfaces, validate_profile, wpa_bssid_to_string},
     wireless::{
         WifiBackend,
@@ -43,15 +47,19 @@ pub struct WpaSupplicant {
 
 impl WifiBackend for WpaSupplicant {
     async fn scan_networks(&self) -> Result<Option<SignalStream<'static>>, ManndError> {
+        // Subscribe before triggering the scan so a fast ScanDone signal isn't missed.
+        let stream = self.get_interface_signal("ScanDone").await?;
+
         if self.get_interface_prop::<bool>("Scanning").await? {
-            return Ok(None);
+            return Ok(Some(stream));
         }
 
         let mut dict: HashMap<String, OwnedVariant> = HashMap::new();
         dict.insert("Type".to_string(), Variant::new("active").try_to_owned()?);
-        self.call_interface_method_noreply("Scan", dict).await?;
+        let proxy = self.active_interface_proxy().await?;
+        proxy.call::<_, _, ()>("Scan", &dict).await?;
 
-        Ok(Some(self.get_interface_signal("ScanDone").await?))
+        Ok(Some(stream))
     }
 
     #[instrument(err, skip(self))]
@@ -102,8 +110,7 @@ impl WifiBackend for WpaSupplicant {
 
             if with_state(|state| Arc::clone(&state.wifi_config).ui.show_hidden_networks)
                 == Some(false)
-                && (info.id.ssid.is_empty()
-                    || info.id.ssid.as_bytes().iter().all(|&v| v == 0))
+                && (info.id.ssid.is_empty() || info.id.ssid.as_bytes().iter().all(|&v| v == 0))
             {
                 continue;
             }
@@ -147,8 +154,10 @@ impl WifiBackend for WpaSupplicant {
     async fn connect_network(&self, profile: &NetworkProfile) -> Result<(), ManndError> {
         let path = self.add_network(profile).await?;
 
-        self.call_interface_method_noreply("SelectNetwork", path)
-            .await?;
+        if let Err(err) = self.select_and_wait_connected(&path).await {
+            let _ = self.remove_network_path(&path).await;
+            return Err(err);
+        }
 
         modify_state(|state| {
             if let Some(existing) = state
@@ -188,9 +197,7 @@ impl WifiBackend for WpaSupplicant {
             return Err(ManndError::NetworkNotFound);
         };
 
-        self.call_interface_method_noreply("SelectNetwork", path)
-            .await?;
-        Ok(())
+        self.select_and_wait_connected(&path).await
     }
 
     async fn disconnect(&self) -> Result<(), ManndError> {
@@ -361,6 +368,105 @@ impl WpaSupplicant {
         .await?)
     }
 
+    async fn active_interface_props_proxy(&self) -> Result<Proxy<'_>, ManndError> {
+        let Some(interface) = &self.active_interface else {
+            return Err(ManndError::WpaNoInterfaces);
+        };
+
+        Ok(Proxy::new(
+            &self.conn,
+            self.service.clone(),
+            interface.path.clone(),
+            "org.freedesktop.DBus.Properties",
+        )
+        .await?)
+    }
+
+    async fn remove_network_path(&self, path: &OwnedObjectPath) -> Result<(), ManndError> {
+        let proxy = self.active_interface_proxy().await?;
+        proxy.call::<_, _, ()>("RemoveNetwork", path).await?;
+        Ok(())
+    }
+
+    async fn select_and_wait_connected(&self, path: &OwnedObjectPath) -> Result<(), ManndError> {
+        let iface_proxy = self.active_interface_proxy().await?;
+        let props_proxy = self.active_interface_props_proxy().await?;
+
+        // Subscribe before SelectNetwork so fast transitions aren't missed.
+        let mut signal = props_proxy.receive_signal("PropertiesChanged").await?;
+        let initial_network =
+            get_prop_from_proxy::<OwnedObjectPath>(&iface_proxy, "CurrentNetwork")
+                .await
+                .unwrap_or_else(|_| OwnedObjectPath::from(ObjectPath::from_str_unchecked("/")));
+
+        iface_proxy.call::<_, _, ()>("SelectNetwork", path).await?;
+
+        let cur_state = get_prop_from_proxy::<String>(&iface_proxy, "State")
+            .await
+            .unwrap_or_default();
+        let cur_network = get_prop_from_proxy::<OwnedObjectPath>(&iface_proxy, "CurrentNetwork")
+            .await
+            .unwrap_or(initial_network);
+        if cur_state == "completed" && cur_network == *path {
+            return Ok(());
+        }
+
+        let mut tracker = WpaConnectTracker::new(path.clone(), cur_network);
+        let wait_res = timeout(CONNECT_TIMEOUT, async {
+            while let Some(next) = signal.next().await {
+                let body = next.body();
+                let Ok((iface, changed, _)) =
+                    body.deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
+                else {
+                    continue;
+                };
+                if iface != "fi.w1.wpa_supplicant1.Interface" {
+                    continue;
+                }
+
+                let state = changed
+                    .get("State")
+                    .and_then(|v| v.downcast_ref::<&str>().ok());
+                let mut current_net = changed
+                    .get("CurrentNetwork")
+                    .and_then(|v| OwnedObjectPath::try_from(v.clone()).ok());
+                let mut disconnect_reason = changed
+                    .get("DisconnectReason")
+                    .and_then(|v| v.downcast_ref::<i32>().ok());
+
+                if matches!(state, Some("completed")) && current_net.is_none() {
+                    current_net =
+                        get_prop_from_proxy::<OwnedObjectPath>(&iface_proxy, "CurrentNetwork")
+                            .await
+                            .ok();
+                }
+                if matches!(state, Some("disconnected")) && disconnect_reason.is_none() {
+                    disconnect_reason =
+                        get_prop_from_proxy::<i32>(&iface_proxy, "DisconnectReason")
+                            .await
+                            .ok();
+                }
+
+                match tracker.on_update(state, current_net, disconnect_reason) {
+                    ConnectOutcome::Pending => {}
+                    ConnectOutcome::Connected => return Ok(()),
+                    ConnectOutcome::Failed(reason) => {
+                        return Err(ManndError::ConnectionFailed(reason));
+                    }
+                }
+            }
+            Err(ManndError::ConnectionFailed(
+                "Signal stream ended unexpectedly".to_string(),
+            ))
+        })
+        .await;
+
+        match wait_res {
+            Ok(res) => res,
+            Err(_) => Err(ManndError::Timeout),
+        }
+    }
+
     async fn is_connected(&self) -> Result<(bool, OwnedObjectPath), ManndError> {
         let cur_network = self
             .get_interface_prop::<OwnedObjectPath>("CurrentNetwork")
@@ -478,7 +584,7 @@ impl WpaSupplicant {
             get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "Properties").await?;
         match properties.get("ssid").map(|v| &**v) {
             Some(Variant::Str(s)) => Ok(s.as_str().trim_matches('"').to_string()),
-            _ => Err(ManndError::NetworkNotFound)
+            _ => Err(ManndError::NetworkNotFound),
         }
     }
 
@@ -684,7 +790,10 @@ impl WpaSupplicant {
                     "key_mgmt".into(),
                     Variant::new("WPA-PSK SAE").try_to_owned()?,
                 );
-                body.insert("psk".into(), Variant::new(password.expose()).try_to_owned()?);
+                body.insert(
+                    "psk".into(),
+                    Variant::new(password.expose()).try_to_owned()?,
+                );
             }
             (security, _) if !security.is_supported() => {
                 return Err(ManndError::UnsupportedSecurity(security));
@@ -714,6 +823,79 @@ impl WpaSupplicant {
         let network_path: OwnedObjectPath = proxy.call("AddNetwork", &body).await?;
 
         Ok(network_path)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ConnectOutcome {
+    Pending,
+    Connected,
+    Failed(String),
+}
+
+struct WpaConnectTracker {
+    target: OwnedObjectPath,
+    current_network: OwnedObjectPath,
+    attempted_target: bool,
+    last_phase: Option<String>,
+}
+
+impl WpaConnectTracker {
+    const fn new(target: OwnedObjectPath, current_network: OwnedObjectPath) -> Self {
+        Self {
+            target,
+            current_network,
+            attempted_target: false,
+            last_phase: None,
+        }
+    }
+
+    fn on_update(
+        &mut self,
+        state: Option<&str>,
+        current_network: Option<OwnedObjectPath>,
+        disconnect_reason: Option<i32>,
+    ) -> ConnectOutcome {
+        if let Some(net) = current_network {
+            self.current_network = net;
+        }
+
+        let Some(state) = state else {
+            return ConnectOutcome::Pending;
+        };
+
+        match state {
+            "completed" if self.current_network == self.target => ConnectOutcome::Connected,
+            "authenticating" | "associating" | "associated" | "4way_handshake"
+            | "group_handshake"
+                if self.current_network == self.target =>
+            {
+                self.attempted_target = true;
+                self.last_phase = Some(state.to_string());
+                ConnectOutcome::Pending
+            }
+            "disconnected" if self.attempted_target => {
+                let base = match self.last_phase.as_deref() {
+                    Some("4way_handshake" | "group_handshake") => {
+                        "Authentication failed (check password)".to_string()
+                    }
+                    Some(phase) => format!("Connection failed during {phase}"),
+                    None => "Disconnected before completing connection".to_string(),
+                };
+                let reason = match disconnect_reason {
+                    Some(code) if code != 0 => format!("{base} (reason {code})"),
+                    _ => base,
+                };
+                ConnectOutcome::Failed(reason)
+            }
+            "inactive" if self.attempted_target => {
+                ConnectOutcome::Failed("Connection failed (network became inactive)".to_string())
+            }
+            "interface_disabled" => {
+                ConnectOutcome::Failed("Wireless interface is disabled".to_string())
+            }
+            _ => ConnectOutcome::Pending,
+        }
     }
 }
 
@@ -917,5 +1099,50 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(string_property(&owe, "key_mgmt"), "OWE");
+    }
+
+    #[test]
+    fn wpa_connect_tracker_handles_switchover_and_failures() {
+        let old =
+            OwnedObjectPath::try_from("/fi/w1/wpa_supplicant1/Interfaces/0/Networks/0").unwrap();
+        let target =
+            OwnedObjectPath::try_from("/fi/w1/wpa_supplicant1/Interfaces/0/Networks/1").unwrap();
+        let root = OwnedObjectPath::try_from("/").unwrap();
+
+        // Disconnecting from the previous network before attempting target is not a failure.
+        let mut tracker = WpaConnectTracker::new(target.clone(), old.clone());
+        assert_eq!(
+            tracker.on_update(Some("disconnected"), Some(root.clone()), Some(3)),
+            ConnectOutcome::Pending
+        );
+        assert_eq!(
+            tracker.on_update(Some("completed"), Some(old.clone()), None),
+            ConnectOutcome::Pending
+        );
+        assert_eq!(
+            tracker.on_update(Some("authenticating"), Some(target.clone()), None),
+            ConnectOutcome::Pending
+        );
+        assert_eq!(
+            tracker.on_update(Some("4way_handshake"), None, None),
+            ConnectOutcome::Pending
+        );
+        assert_eq!(
+            tracker.on_update(Some("completed"), None, None),
+            ConnectOutcome::Connected
+        );
+
+        // Failing during 4-way handshake reports an authentication failure.
+        let mut failing = WpaConnectTracker::new(target.clone(), root.clone());
+        assert_eq!(
+            failing.on_update(Some("4way_handshake"), Some(target), None),
+            ConnectOutcome::Pending
+        );
+        assert_eq!(
+            failing.on_update(Some("disconnected"), Some(root), Some(15)),
+            ConnectOutcome::Failed(
+                "Authentication failed (check password) (reason 15)".to_string()
+            )
+        );
     }
 }

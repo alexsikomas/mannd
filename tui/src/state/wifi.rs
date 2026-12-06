@@ -83,7 +83,7 @@ impl WifiState {
             }
         }
 
-        if self.actions.selected() == None {
+        if self.actions.selected().is_none() {
             self.actions.set(ConnectionAction::Scan);
         }
     }
@@ -144,24 +144,20 @@ impl Component for WifiState {
                                             PromptState::PskConnect(prompt),
                                         ))
                                     }
-                                    SecurityKind::Enterprise => {
-                                        StateResult::Command(StateCommand::Prompt(
-                                            PromptState::Info(InfoPrompt::new(
-                                                "Enterprise (802.1X) networks are not supported yet"
-                                                    .to_string(),
-                                                PopupType::Error,
-                                            )),
-                                        ))
-                                    }
-                                    SecurityKind::Unsupported => {
-                                        StateResult::Command(StateCommand::Prompt(
-                                            PromptState::Info(InfoPrompt::new(
-                                                "This network's security mode is not supported"
-                                                    .to_string(),
-                                                PopupType::Error,
-                                            )),
-                                        ))
-                                    }
+                                    SecurityKind::Enterprise => StateResult::Command(
+                                        StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
+                                            "Enterprise (802.1X) networks are not supported yet"
+                                                .to_string(),
+                                            PopupType::Error,
+                                        ))),
+                                    ),
+                                    SecurityKind::Unsupported => StateResult::Command(
+                                        StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
+                                            "This network's security mode is not supported"
+                                                .to_string(),
+                                            PopupType::Error,
+                                        ))),
+                                    ),
                                 }
                             } else {
                                 StateResult::Consumed
@@ -205,11 +201,9 @@ impl Component for WifiState {
                         self.refresh_available_actions(&net_ctx.networks);
                     }
                 }
-                KeyAction::Up => {
-                    if !net_ctx.networks.is_empty() {
-                        self.network_cursor.prev(net_ctx.networks.len());
-                        self.refresh_available_actions(&net_ctx.networks);
-                    }
+                KeyAction::Up if !net_ctx.networks.is_empty() => {
+                    self.network_cursor.prev(net_ctx.networks.len());
+                    self.refresh_available_actions(&net_ctx.networks);
                 }
                 _ => {}
             },
@@ -254,7 +248,11 @@ mod tests {
             assert!(!wifi.actions.items.contains(&ConnectionAction::Connect));
         }
 
-        for security in [SecurityKind::Open, SecurityKind::Wpa2, SecurityKind::Wpa3Sae] {
+        for security in [
+            SecurityKind::Open,
+            SecurityKind::Wpa2,
+            SecurityKind::Wpa3Sae,
+        ] {
             wifi.refresh_available_actions(&[nearby(security)]);
             assert!(wifi.actions.items.contains(&ConnectionAction::Connect));
         }

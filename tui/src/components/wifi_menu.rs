@@ -146,9 +146,7 @@ impl<'a> Connection<'a> {
                 Span::styled("  ".to_string(), network_style.bold())
             }
             SecurityKind::Enterprise => Span::styled("  (EAP)".to_string(), network_style.bold()),
-            SecurityKind::Unsupported => {
-                Span::styled(" (Unsupported)".to_string(), network_style)
-            }
+            SecurityKind::Unsupported => Span::styled(" (Unsupported)".to_string(), network_style),
         }
     }
 
