@@ -1,220 +1,69 @@
 use mannd::{
-    controller::WifiDaemonType,
     state::messages::{NetworkAction, WifiAction, WpaAction},
     store::{
-        NetworkOptions, NetworkProfile, NetworkSummary, PmfMode, SaePwe, Secret, SecurityKind,
-        WifiCredentials,
+        NetworkOptions, NetworkProfile, NetworkSummary, Secret, SecurityKind, WifiCredentials,
     },
     wireless::wpa_supplicant::WpaInterface,
 };
 
 use crate::{
     keys::KeyAction,
-    state::{AppContext, Component, Cursor, SelectableList, StateCommand, StateResult, TextInput},
+    state::{AppContext, Cursor, TextInput, UiCommand},
 };
 
 #[derive(Debug)]
 pub enum PromptState {
     PskConnect(PskConnectionPrompt),
     WpaInterface(WpaInterfacePrompt),
-    /// Displays general info or errors to the user
     Info(InfoPrompt),
 }
 
-impl Component for PromptState {
-    fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> StateResult {
+impl PromptState {
+    pub(crate) fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> UiCommand {
         match self {
-            PromptState::PskConnect(prompt) => prompt.on_key(key, ctx),
-            PromptState::Info(prompt) => prompt.on_key(key, ctx),
-            PromptState::WpaInterface(prompt) => prompt.on_key(key, ctx),
+            Self::PskConnect(prompt) => prompt.on_key(key),
+            Self::Info(prompt) => prompt.on_key(key),
+            Self::WpaInterface(prompt) => prompt.on_key(key, ctx),
         }
     }
 }
 
-#[derive(Eq, Clone, Debug, PartialEq)]
-pub enum PskPromptField {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PskField {
     Password,
     Show,
-    AdvancedToggle,
-    AdvSetting(AdvPskSetting),
-    Connect,
     Back,
-}
-
-impl PskPromptField {
-    fn get_fields(is_wpa3: bool, adv_open: bool, daemon: &WifiDaemonType) -> Vec<PskPromptField> {
-        let mut fields = vec![
-            PskPromptField::Password,
-            PskPromptField::Show,
-            PskPromptField::AdvancedToggle,
-        ];
-
-        if adv_open && *daemon == WifiDaemonType::Wpa {
-            fields.push(PskPromptField::AdvSetting(AdvPskSetting::Bssid));
-            fields.push(PskPromptField::AdvSetting(AdvPskSetting::BssidBlacklist));
-            fields.push(PskPromptField::AdvSetting(AdvPskSetting::Pmf));
-
-            if is_wpa3 {
-                fields.push(PskPromptField::AdvSetting(AdvPskSetting::SaePwe));
-            }
-        }
-
-        fields.push(PskPromptField::Connect);
-        fields.push(PskPromptField::Back);
-        fields
-    }
-}
-
-#[derive(Eq, Clone, Debug, PartialEq)]
-pub enum AdvPskSetting {
-    Bssid,
-    BssidBlacklist,
-    Pmf,
-    SaePwe,
-}
-
-#[derive(Debug, Default)]
-pub struct PskAdvInput {
-    pub bssid: TextInput,
-    pub bssid_blacklist: TextInput,
-    pub pmf: Option<PmfMode>,
-    pub sae_pwe: Option<SaePwe>,
+    Connect,
 }
 
 #[derive(Debug)]
 pub struct PskConnectionPrompt {
     pub network: NetworkSummary,
-    pub daemon: WifiDaemonType,
     pub password: TextInput,
     pub show_password: bool,
-    pub advanced_open: bool,
-    pub advanced_inputs: PskAdvInput,
-    pub select: SelectableList<PskPromptField>,
+    pub focus: PskField,
 }
 
 impl PskConnectionPrompt {
-    pub fn new(network: NetworkSummary, daemon: WifiDaemonType) -> Self {
-        let mut advanced = PskAdvInput::default();
-        if let Some(bssid) = &network.id.pinned_bssid {
-            advanced.bssid = TextInput::with_value(bssid);
-        }
-
-        let select = SelectableList::new(PskPromptField::get_fields(
-            network.id.security == SecurityKind::Wpa3Sae,
-            false,
-            &daemon,
-        ));
-
+    pub fn new(network: NetworkSummary) -> Self {
         Self {
             network,
-            daemon,
-            password: TextInput::new(),
+            password: TextInput::default(),
             show_password: false,
-            advanced_open: false,
-            advanced_inputs: advanced,
-            select,
+            focus: PskField::Password,
         }
-    }
-
-    pub fn advanced_fields(&self) -> Vec<AdvPskSetting> {
-        self.select
-            .items
-            .iter()
-            .filter_map(|f| match f {
-                PskPromptField::AdvSetting(setting) => Some(setting.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn backspace(&mut self) {
-        match self.select.selected() {
-            Some(PskPromptField::Password) => self.password.backspace(),
-            Some(PskPromptField::AdvSetting(setting)) => match setting {
-                AdvPskSetting::Bssid => self.advanced_inputs.bssid.backspace(),
-                AdvPskSetting::BssidBlacklist => self.advanced_inputs.bssid_blacklist.backspace(),
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-
-    fn push_text(&mut self, s: &str) {
-        match self.select.selected() {
-            Some(PskPromptField::Password) => self.password.push_str(s),
-            Some(PskPromptField::AdvSetting(setting)) => match setting {
-                AdvPskSetting::Bssid => self.advanced_inputs.bssid.push_str(s),
-                AdvPskSetting::BssidBlacklist => self.advanced_inputs.bssid_blacklist.push_str(s),
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-
-    fn cycle_option<T: Clone + PartialEq>(
-        current: &mut Option<T>,
-        options: &[Option<T>],
-        forward: bool,
-    ) {
-        let cur_idx = options.iter().position(|opt| opt == current).unwrap_or(0);
-
-        let next_idx = if forward {
-            (cur_idx + 1) % options.len()
-        } else {
-            cur_idx.checked_sub(1).unwrap_or(options.len() - 1)
-        };
-
-        *current = options[next_idx].clone();
-    }
-
-    fn cycle_pmf(&mut self, forward: bool) {
-        let opts = [
-            None,
-            Some(PmfMode::Disabled),
-            Some(PmfMode::Optional),
-            Some(PmfMode::Required),
-        ];
-        Self::cycle_option(&mut self.advanced_inputs.pmf, &opts, forward);
-    }
-
-    fn cycle_sae_pwe(&mut self, forward: bool) {
-        let opts = [
-            None,
-            Some(SaePwe::HuntAndPeck),
-            Some(SaePwe::HashToElement),
-            Some(SaePwe::Both),
-        ];
-        Self::cycle_option(&mut self.advanced_inputs.sae_pwe, &opts, forward);
     }
 
     fn build_profile(&self) -> NetworkProfile {
-        let mut id = self.network.id.clone();
-        let mut options = NetworkOptions::default();
-
-        if matches!(self.daemon, WifiDaemonType::Wpa) {
-            let bssid = self.advanced_inputs.bssid.value.trim();
-            id = id.with_pinned_bssid((!bssid.is_empty()).then(|| bssid.to_string()));
-            options.bssid_blacklist = self
-                .advanced_inputs
-                .bssid_blacklist
-                .value
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(ToString::to_string)
-                .collect();
-            options.pmf = self.advanced_inputs.pmf.clone();
-            if id.security == SecurityKind::Wpa3Sae {
-                options.sae_pwe = self.advanced_inputs.sae_pwe.clone();
-            }
-        }
-
-        let credentials = Self::credentials_for(id.security, &self.password.value);
-
-        NetworkProfile::new(id, credentials, options)
+        let credentials = Self::credentials_for(self.network.id.security, &self.password.value);
+        NetworkProfile::new(
+            self.network.id.clone(),
+            credentials,
+            NetworkOptions::default(),
+        )
     }
 
-    /// A 64 character hex string is a raw PSK, anything else is a passphrase.
+    // A 64-character hex string is a raw PSK, anything else is a passphrase.
     fn credentials_for(security: SecurityKind, password: &str) -> WifiCredentials {
         match security {
             SecurityKind::Open | SecurityKind::Owe => WifiCredentials::None,
@@ -227,145 +76,43 @@ impl PskConnectionPrompt {
             _ => WifiCredentials::Passphrase(Secret::new(password)),
         }
     }
-}
 
-impl Component for PskConnectionPrompt {
-    fn on_key(&mut self, key: &KeyAction, _ctx: &AppContext) -> StateResult {
-        let Some(selected) = self.select.selected() else {
-            return StateResult::Ignored;
-        };
-
+    fn on_key(&mut self, key: &KeyAction) -> UiCommand {
         match key {
-            KeyAction::Up => match selected {
-                PskPromptField::Password | PskPromptField::Show => {
-                    self.select.set(PskPromptField::Connect);
-                }
-                PskPromptField::Connect | PskPromptField::Back => {
-                    if self.advanced_open {
-                        let adv = self.advanced_fields();
-                        let Some(last) = adv.last() else {
-                            return StateResult::Consumed;
-                        };
-
-                        self.select.set(PskPromptField::AdvSetting(last.clone()));
-                    } else {
-                        self.select.set(PskPromptField::AdvancedToggle);
-                    }
-                }
-                PskPromptField::AdvancedToggle => {
-                    self.select.set(PskPromptField::Password);
-                }
-                _ => {
-                    self.select.prev();
-                }
-            },
-            KeyAction::Down => match selected {
-                PskPromptField::Password | PskPromptField::Show => {
-                    let Some(idx) = self
-                        .select
-                        .items
-                        .iter()
-                        .position(|i| *i == PskPromptField::Show)
-                    else {
-                        return StateResult::Consumed;
-                    };
-                    self.select.selected_index = idx + 1;
-                }
-                PskPromptField::Connect | PskPromptField::Back => {
-                    self.select.set(PskPromptField::Password);
-                }
-                _ => {
-                    self.select.next();
-                }
-            },
+            KeyAction::Up | KeyAction::Down => {
+                self.focus = match self.focus {
+                    PskField::Password | PskField::Show => PskField::Connect,
+                    PskField::Back | PskField::Connect => PskField::Password,
+                };
+            }
             KeyAction::Left | KeyAction::Right => {
-                let forward = key == &KeyAction::Right;
-                match selected {
-                    PskPromptField::Connect => {
-                        self.select.set(PskPromptField::Back);
-                    }
-                    PskPromptField::Back => {
-                        self.select.set(PskPromptField::Connect);
-                    }
-                    PskPromptField::Password => {
-                        self.select.set(PskPromptField::Show);
-                    }
-                    PskPromptField::Show => {
-                        self.select.set(PskPromptField::Password);
-                    }
-                    PskPromptField::AdvSetting(setting) => match setting {
-                        AdvPskSetting::Pmf => {
-                            self.cycle_pmf(forward);
-                        }
-                        AdvPskSetting::SaePwe => {
-                            self.cycle_sae_pwe(forward);
-                        }
-                        _ => {}
-                    },
-                    _ => {}
-                }
+                self.focus = match self.focus {
+                    PskField::Password => PskField::Show,
+                    PskField::Show => PskField::Password,
+                    PskField::Back => PskField::Connect,
+                    PskField::Connect => PskField::Back,
+                };
             }
-            KeyAction::Backspace => {
-                self.backspace();
-            }
-            KeyAction::Char(c) => {
-                let mut s = String::with_capacity(1);
-                s.push(*c);
-                self.push_text(&s);
-            }
-            KeyAction::Paste(s) => {
-                self.push_text(s);
-            }
-            KeyAction::Enter => match selected {
-                PskPromptField::Connect => {
-                    let profile = self.build_profile();
-                    return StateResult::Command(StateCommand::NetworkAction(NetworkAction::Wifi(
-                        WifiAction::Connect(profile),
+            KeyAction::Enter => match self.focus {
+                PskField::Connect => {
+                    return UiCommand::Network(NetworkAction::Wifi(WifiAction::Connect(
+                        self.build_profile(),
                     )));
                 }
-                PskPromptField::Back => {
-                    return StateResult::Command(StateCommand::PopPrompt);
-                }
-                PskPromptField::Show => {
-                    self.show_password = !self.show_password;
-                }
-                PskPromptField::AdvancedToggle => {
-                    self.advanced_open = !self.advanced_open;
-                    let is_wpa3 = self.network.id.security == SecurityKind::Wpa3Sae;
-                    let previous = self.select.selected().cloned();
-
-                    self.select.items =
-                        PskPromptField::get_fields(is_wpa3, self.advanced_open, &self.daemon);
-
-                    if let Some(prev) = previous
-                        && let Some(index) = self.select.items.iter().position(|f| *f == prev)
-                    {
-                        self.select.selected_index = index;
-                    } else {
-                        self.select.selected_index = self
-                            .select
-                            .selected_index
-                            .min(self.select.items.len().saturating_sub(1));
-                    }
-                }
-                PskPromptField::AdvSetting(setting) => match setting {
-                    AdvPskSetting::Pmf => {
-                        self.cycle_pmf(true);
-                    }
-                    AdvPskSetting::SaePwe => {
-                        self.cycle_sae_pwe(true);
-                    }
-                    _ => {}
-                },
-                _ => {}
+                PskField::Back => return UiCommand::PopPrompt,
+                PskField::Show => self.show_password = !self.show_password,
+                PskField::Password => {}
             },
+            _ if self.focus == PskField::Password => {
+                self.password.handle_key(key);
+            }
             _ => {}
         }
-        StateResult::Consumed
+        UiCommand::None
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopupType {
     General,
     Error,
@@ -378,18 +125,14 @@ pub struct InfoPrompt {
 }
 
 impl InfoPrompt {
-    pub fn new(reason: String, kind: PopupType) -> Self {
+    pub const fn new(reason: String, kind: PopupType) -> Self {
         Self { reason, kind }
     }
-}
 
-impl Component for InfoPrompt {
-    fn on_key(&mut self, key: &KeyAction, _ctx: &AppContext) -> StateResult {
+    fn on_key(&self, key: &KeyAction) -> UiCommand {
         match key {
-            KeyAction::Enter | KeyAction::Backspace => {
-                StateResult::Command(StateCommand::PopPrompt)
-            }
-            _ => StateResult::Ignored,
+            KeyAction::Enter | KeyAction::Backspace => UiCommand::PopPrompt,
+            _ => UiCommand::None,
         }
     }
 }
@@ -400,73 +143,10 @@ pub struct WpaInterfacePrompt {
     pub pending_remove: Option<String>,
 }
 
-impl Component for WpaInterfacePrompt {
-    fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> StateResult {
-        let Some(ifaces) = &ctx.net_ctx.wpa_interfaces else {
-            return StateResult::Consumed;
-        };
-
-        let ordered = WpaInterfacePrompt::ordered_iface_indicies(ifaces);
-
-        if ordered.is_empty() {
-            self.interface_cursor.index = 0;
-            self.pending_remove = None;
-        } else if self.interface_cursor.index >= ordered.len() {
-            self.interface_cursor.index = ordered.len() - 1;
-        }
-
-        match key {
-            KeyAction::Enter => {
-                let Some(&real_idx) = ordered.get(self.interface_cursor.index) else {
-                    return StateResult::Consumed;
-                };
-
-                let Some(selected) = ifaces.get(real_idx) else {
-                    return StateResult::Consumed;
-                };
-
-                match selected {
-                    WpaInterface::Unmanaged(iface) => {
-                        self.pending_remove = None;
-                        StateResult::Command(StateCommand::NetworkAction(NetworkAction::Wpa(
-                            WpaAction::CreateInterface(iface.clone()),
-                        )))
-                    }
-                    WpaInterface::Managed(_) => {
-                        let name = selected.name().to_string();
-
-                        if self.pending_remove.as_deref() == Some(name.as_str()) {
-                            self.pending_remove = None;
-                            StateResult::Command(StateCommand::NetworkAction(NetworkAction::Wpa(
-                                WpaAction::RemoveInterface(name),
-                            )))
-                        } else {
-                            self.pending_remove = Some(name);
-                            StateResult::Consumed
-                        }
-                    }
-                }
-            }
-            KeyAction::Up => {
-                self.pending_remove = None;
-                self.interface_cursor.prev(ordered.len());
-                StateResult::Consumed
-            }
-            KeyAction::Down => {
-                self.pending_remove = None;
-                self.interface_cursor.next(ordered.len());
-                StateResult::Consumed
-            }
-            _ => StateResult::Consumed,
-        }
-    }
-}
-
 impl WpaInterfacePrompt {
-    pub fn ordered_iface_indicies(ifaces: &[WpaInterface]) -> Vec<usize> {
-        let mut unmanaged = vec![];
-        let mut managed = vec![];
-
+    pub fn partitioned_indices(ifaces: &[WpaInterface]) -> (Vec<usize>, Vec<usize>) {
+        let mut unmanaged = Vec::new();
+        let mut managed = Vec::new();
         for (idx, iface) in ifaces.iter().enumerate() {
             if iface.is_managed() {
                 managed.push(idx);
@@ -474,9 +154,63 @@ impl WpaInterfacePrompt {
                 unmanaged.push(idx);
             }
         }
+        (unmanaged, managed)
+    }
 
-        unmanaged.extend(managed);
-        unmanaged
+    fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> UiCommand {
+        let Some(ifaces) = &ctx.net_ctx.wpa_interfaces else {
+            return UiCommand::None;
+        };
+
+        let (mut ordered, managed) = Self::partitioned_indices(ifaces);
+        ordered.extend(managed);
+
+        if ordered.is_empty() {
+            self.interface_cursor.index = 0;
+            self.pending_remove = None;
+            return UiCommand::None;
+        }
+        self.interface_cursor.clamp(ordered.len());
+
+        match key {
+            KeyAction::Enter => {
+                let Some(selected) = ordered
+                    .get(self.interface_cursor.index)
+                    .and_then(|&idx| ifaces.get(idx))
+                else {
+                    return UiCommand::None;
+                };
+                match selected {
+                    WpaInterface::Unmanaged(iface) => {
+                        self.pending_remove = None;
+                        UiCommand::Network(NetworkAction::Wpa(WpaAction::CreateInterface(
+                            iface.clone(),
+                        )))
+                    }
+                    WpaInterface::Managed(_) => {
+                        let name = selected.name().to_string();
+                        if self.pending_remove.as_deref() == Some(name.as_str()) {
+                            self.pending_remove = None;
+                            UiCommand::Network(NetworkAction::Wpa(WpaAction::RemoveInterface(name)))
+                        } else {
+                            self.pending_remove = Some(name);
+                            UiCommand::None
+                        }
+                    }
+                }
+            }
+            KeyAction::Up => {
+                self.pending_remove = None;
+                self.interface_cursor.prev(ordered.len());
+                UiCommand::None
+            }
+            KeyAction::Down => {
+                self.pending_remove = None;
+                self.interface_cursor.next(ordered.len());
+                UiCommand::None
+            }
+            _ => UiCommand::None,
+        }
     }
 }
 

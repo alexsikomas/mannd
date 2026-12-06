@@ -26,8 +26,8 @@ use tokio_util::{
 };
 use tracing::Level;
 use tui::{
-    SETTINGS,
     app::{App, Backend},
+    keys::Keymap,
     ui::Theme,
 };
 
@@ -58,13 +58,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
     let max_log_level = Level::from_str(&settings.debug.max_log_level)?;
     setup_logging(&ctx, Path::new("logs/tui.log"), max_log_level)?;
 
-    SETTINGS
-        .set(settings)
-        .expect("SETTINGS already initialised");
-    Theme::new()?;
+    // Validate theme and keymap before sudo prompt or entering alternate screen.
+    Theme::init(&settings.theme)?;
+    let keymap = Keymap::from_config(&settings.keybinds)?;
 
     let (backend, caps) = connect_backend(uid).await?;
-    App::new(backend, caps).run().await?;
+    App::new(backend, caps, keymap).run().await?;
     Ok(())
 }
 

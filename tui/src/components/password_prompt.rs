@@ -1,6 +1,6 @@
 use mannd::store::NetworkSummary;
 use ratatui::{
-    layout::{Constraint, Flex, Layout, Margin, Offset, Rect, Spacing},
+    layout::{Constraint, Flex, Layout, Margin, Rect, Spacing},
     style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Widget},
@@ -8,7 +8,7 @@ use ratatui::{
 
 use crate::{
     components::layout::centered_overlay,
-    state::prompts::{PskConnectionPrompt, PskPromptField},
+    state::prompts::{PskConnectionPrompt, PskField},
     ui::theme,
 };
 
@@ -80,7 +80,7 @@ impl Widget for PasswordPrompt<'_> {
         //     styles.push(style);
         // }
 
-        let selected = self.info.select.selected();
+        let selected = self.info.focus;
         let control_style = |active: bool| {
             if active {
                 Style::new().fg(theme.accent.color())
@@ -93,19 +93,13 @@ impl Widget for PasswordPrompt<'_> {
             .title_top(Line::from(" Password ").style(Style::new().fg(theme.tertiary.color())))
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .style(control_style(matches!(
-                selected,
-                Some(PskPromptField::Password)
-            )));
+            .style(control_style(selected == PskField::Password));
 
         let show_block = Block::new()
             .title_top(Line::from(" Show ").centered())
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .style(control_style(matches!(
-                selected,
-                Some(PskPromptField::Show)
-            )));
+            .style(control_style(selected == PskField::Show));
 
         let password_areas = Layout::horizontal([
             Constraint::Percentage(100), // password box
@@ -139,29 +133,15 @@ impl Widget for PasswordPrompt<'_> {
         password_text.render(password_text_area, buf);
         select_text.render(password_areas[1].inner(Margin::new(1, 1)), buf);
 
-        let adv_toggle_area = password_text_area.offset(Offset { x: 0, y: 5 });
-        Line::from("UNDER CONSTRUCTION")
-            .style(control_style(matches!(
-                selected,
-                Some(PskPromptField::AdvancedToggle)
-            )))
-            .render(adv_toggle_area, buf);
-
         let connect_block = Block::new()
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .style(control_style(matches!(
-                selected,
-                Some(PskPromptField::Connect)
-            )));
+            .style(control_style(selected == PskField::Connect));
 
         let back_block = Block::new()
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .style(control_style(matches!(
-                selected,
-                Some(PskPromptField::Back)
-            )));
+            .style(control_style(selected == PskField::Back));
 
         let button_layouts = Layout::vertical([Constraint::Min(0), Constraint::Length(3)])
             .flex(Flex::Center)

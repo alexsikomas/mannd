@@ -4,7 +4,6 @@
 //!
 //! The store persists application and wireless daemon state across sessions.
 
-use derive_builder::Builder;
 use postcard::{from_bytes, to_allocvec};
 use redb::{
     Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, TableDefinition, TableError,
@@ -17,15 +16,7 @@ use std::{
 };
 use tracing::instrument;
 
-use crate::{
-    RuntimeContext,
-    error::ManndError,
-    safe_fs::SafeDir,
-    wireless::{
-        common::NetworkFlags,
-        wifi_config::{BandType, MacRandomization},
-    },
-};
+use crate::{RuntimeContext, error::ManndError, safe_fs::SafeDir, wireless::common::NetworkFlags};
 
 const APP_STATE_KEY: &str = "app_state";
 const WPA_STATE_KEY: &str = "wpa_state";
@@ -350,33 +341,10 @@ pub struct NetworkSummary {
     pub freq_mhz: Option<u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NetworkOptions {
     pub hidden: bool,
-    pub autoconnect: bool,
-    pub priority: i32,
-    pub bssid_blacklist: Vec<String>,
-    pub mac_randomization: Option<MacRandomization>,
-    pub pmf: Option<PmfMode>,
-    pub sae_pwe: Option<SaePwe>,
     pub pref_ghz: Option<Ghz>,
-    pub wpa_policy_override: Option<WpaNetworkPolicyOverride>,
-}
-
-impl Default for NetworkOptions {
-    fn default() -> Self {
-        Self {
-            hidden: false,
-            autoconnect: true,
-            priority: 0,
-            bssid_blacklist: Vec::new(),
-            mac_randomization: None,
-            pmf: None,
-            sae_pwe: None,
-            pref_ghz: None,
-            wpa_policy_override: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,17 +372,6 @@ pub enum Ghz {
     Six,
 }
 
-impl From<u16> for Ghz {
-    fn from(value: u16) -> Self {
-        match value {
-            2000..3000 => Self::Two,
-            5000..5900 => Self::Five,
-            5900..7000 => Self::Six,
-            _ => Self::Two,
-        }
-    }
-}
-
 impl From<Ghz> for &'static str {
     fn from(val: Ghz) -> Self {
         match val {
@@ -427,36 +384,6 @@ impl From<Ghz> for &'static str {
             }
         }
     }
-}
-
-#[derive(Builder, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WpaNetworkPolicyOverride {
-    #[builder(default = "vec![]")]
-    pub allow_freq_mhz: Vec<u32>,
-    #[builder(default = "None")]
-    pub band_type: Option<BandType>,
-
-    #[builder(default = "None")]
-    pub pmf: Option<PmfMode>,
-    #[builder(default = "None")]
-    pub sae_pwe: Option<SaePwe>,
-
-    #[builder(default = "None")]
-    pub mac_randomization: Option<MacRandomization>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PmfMode {
-    Disabled, // pmf=0
-    Optional, // pmf=1 (WPA2)
-    Required, // pmf=2 (WPA3)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum SaePwe {
-    HuntAndPeck,   // sae_pwe=0    older
-    HashToElement, // sae_pwe=1
-    Both,          // sae_pwe=2    wpa_supplicant default
 }
 
 #[cfg(test)]

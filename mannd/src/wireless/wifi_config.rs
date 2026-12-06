@@ -6,15 +6,11 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct WifiConfig {
-    #[serde(default)]
     pub ui: WifiUi,
-    #[serde(default)]
     pub general: WifiGeneral,
-    #[serde(default)]
     pub wpa: WpaPolicy,
-    #[serde(default)]
-    pub iwd: IwdPolicy,
 }
 
 impl WifiConfig {
@@ -36,7 +32,6 @@ impl WifiConfig {
 
         let config: Self =
             ron::from_str(&raw).map_err(|e| ManndError::InvalidPropertyFormat(e.to_string()))?;
-
         config.validate()?;
         Ok(config)
     }
@@ -49,12 +44,12 @@ impl WifiConfig {
                 "Country must be 2 ASCII characters, got {country}"
             )));
         }
-
         Ok(())
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct WifiUi {
     pub show_hidden_networks: bool,
     pub sort_networks_by: WifiUiSort,
@@ -78,14 +73,11 @@ pub enum WifiUiSort {
 
 impl WifiUiSort {
     pub fn sort_networks(&self, networks: &mut [NetworkSummary]) {
-        let get_tier = |n: &NetworkSummary| -> u8 {
-            let is_conn = n.flags.contains(NetworkFlags::CONNECTED);
-            let is_known = n.flags.contains(NetworkFlags::KNOWN);
+        let tier = |n: &NetworkSummary| -> u8 {
             let is_near = n.flags.contains(NetworkFlags::NEARBY);
-
-            if is_conn {
+            if n.flags.contains(NetworkFlags::CONNECTED) {
                 0
-            } else if is_known && is_near {
+            } else if n.flags.contains(NetworkFlags::KNOWN) && is_near {
                 1
             } else if is_near {
                 2
@@ -94,68 +86,38 @@ impl WifiUiSort {
             }
         };
 
-        match self {
-            Self::SignalStrength => {
-                networks.sort_by(|a, b| {
-                    get_tier(a).cmp(&get_tier(b)).then_with(|| {
-                        let signal_ord = match (a.signal_dbm, b.signal_dbm) {
-                            (Some(a_sig), Some(b_sig)) => b_sig.cmp(&a_sig),
-                            (Some(_), None) => Ordering::Less,
-                            (None, Some(_)) => Ordering::Greater,
-                            (None, None) => Ordering::Equal,
-                        };
-                        signal_ord.then_with(|| {
-                            a.id.ssid
-                                .to_ascii_lowercase()
-                                .cmp(&b.id.ssid.to_ascii_lowercase())
-                        })
-                    })
-                });
-            }
-            Self::NameAsc => {
-                networks.sort_by(|a, b| {
-                    get_tier(a).cmp(&get_tier(b)).then_with(|| {
-                        a.id.ssid
-                            .to_ascii_lowercase()
-                            .cmp(&b.id.ssid.to_ascii_lowercase())
-                    })
-                });
-            }
-            Self::NameDesc => {
-                networks.sort_by(|a, b| {
-                    get_tier(a).cmp(&get_tier(b)).then_with(|| {
-                        b.id.ssid
-                            .to_ascii_lowercase()
-                            .cmp(&a.id.ssid.to_ascii_lowercase())
-                    })
-                });
-            }
-        }
+        networks.sort_by(|a, b| {
+            tier(a).cmp(&tier(b)).then_with(|| match self {
+                Self::SignalStrength => match (a.signal_dbm, b.signal_dbm) {
+                    (Some(a_sig), Some(b_sig)) => b_sig.cmp(&a_sig),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => Ordering::Equal,
+                }
+                .then_with(|| cmp_ascii_ignore_case(&a.id.ssid, &b.id.ssid)),
+                Self::NameAsc => cmp_ascii_ignore_case(&a.id.ssid, &b.id.ssid),
+                Self::NameDesc => cmp_ascii_ignore_case(&b.id.ssid, &a.id.ssid),
+            })
+        });
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct WifiGeneral {
     pub country: Option<String>,
     pub preferred_interface: Option<String>,
-    pub mac_randomization: MacRandomization,
-    pub band_type: Option<BandType>,
-}
-
-impl Default for WifiGeneral {
-    fn default() -> Self {
-        Self {
-            preferred_interface: None,
-            country: None,
-            band_type: None,
-            mac_randomization: MacRandomization::Always,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct WpaPolicy {
-    pub allow_freq_mhz: Vec<u32>,
     pub scan_interval_sec: Option<u32>,
     pub autoscan: WpaAutoscan,
     pub fast_reauth: bool,
@@ -164,7 +126,6 @@ pub struct WpaPolicy {
 impl Default for WpaPolicy {
     fn default() -> Self {
         Self {
-            allow_freq_mhz: Vec::new(),
             scan_interval_sec: Some(5),
             autoscan: WpaAutoscan::Disabled,
             fast_reauth: true,
@@ -172,32 +133,11 @@ impl Default for WpaPolicy {
     }
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct IwdPolicy {
-    pub parse_main_conf: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum MacRandomization {
-    Always,
-    Never,
-    PeerNetwork, // wpa
-    Once,        // iwd
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum WpaAutoscan {
     Exponential { base: u32, limit: u32 },
     Periodic { interval: u32 },
     Disabled,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum BandType {
-    Prefer5GHz,
-    Restrict5GHz,
-    Prefer2GHz,
-    Restrict2GHz,
 }
 
 #[cfg(test)]
@@ -220,6 +160,17 @@ mod tests {
             .iter()
             .map(|network| network.id.ssid.as_str())
             .collect()
+    }
+
+    #[test]
+    fn legacy_wifi_conf_fields_are_ignored_cleanly() {
+        let legacy = "(ui:(show_hidden_networks:true,sort_networks_by:NameAsc),general:(country:Some(\"GB\"),preferred_interface:None,mac_randomization:Always,band_type:None),wpa:(allow_freq_mhz:[],scan_interval_sec:Some(10),autoscan:Disabled,fast_reauth:false),iwd:(parse_main_conf:false))";
+        let parsed: WifiConfig = ron::from_str(legacy).unwrap();
+        assert!(parsed.ui.show_hidden_networks);
+        assert_eq!(parsed.ui.sort_networks_by, WifiUiSort::NameAsc);
+        assert_eq!(parsed.general.country.as_deref(), Some("GB"));
+        assert_eq!(parsed.wpa.scan_interval_sec, Some(10));
+        assert!(!parsed.wpa.fast_reauth);
     }
 
     #[test]

@@ -114,7 +114,7 @@ impl Widget for Connection<'_> {
                 break;
             }
 
-            let is_selected = i == self.conn_state.actions.selected_index;
+            let is_selected = i == self.conn_state.actions.cursor.index;
             let (fg_col, bg_col) =
                 self.action_item_colors(&self.conn_state.focused_area, is_selected, theme);
 

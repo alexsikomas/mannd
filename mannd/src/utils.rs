@@ -94,10 +94,6 @@ pub fn validate_profile(profile: &NetworkProfile) -> Result<(), ManndError> {
         validate_mac_addr(bssid, "bssid")?;
     }
 
-    for entry in &profile.options.bssid_blacklist {
-        validate_mac_addr(entry, "bssid_blacklist")?;
-    }
-
     validate_credentials(profile.id.security, &profile.credentials)
 }
 
@@ -280,12 +276,11 @@ mod tests {
     }
 
     #[test]
-    fn validates_network_bssid_and_blacklist_entries() {
+    fn validates_network_pinned_bssid() {
         let mut valid = profile("home", SecurityKind::Open, WifiCredentials::None);
         valid.id = valid
             .id
             .with_pinned_bssid(Some("00:11:22:33:44:55".to_string()));
-        valid.options.bssid_blacklist = vec!["AA:BB:CC:DD:EE:FF".to_string()];
         assert!(validate_profile(&valid).is_ok());
 
         let mut invalid_bssid = profile("home", SecurityKind::Open, WifiCredentials::None);
@@ -294,13 +289,6 @@ mod tests {
             .with_pinned_bssid(Some("not-a-mac".to_string()));
         assert!(matches!(
             validate_profile(&invalid_bssid),
-            Err(ManndError::InvalidPropertyFormat(_))
-        ));
-
-        let mut invalid_blacklist = profile("home", SecurityKind::Open, WifiCredentials::None);
-        invalid_blacklist.options.bssid_blacklist = vec!["also-not-a-mac".to_string()];
-        assert!(matches!(
-            validate_profile(&invalid_blacklist),
             Err(ManndError::InvalidPropertyFormat(_))
         ));
     }

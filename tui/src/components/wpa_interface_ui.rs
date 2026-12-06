@@ -70,19 +70,21 @@ impl Widget for WpaInterfaceUi<'_> {
             .wrap(Wrap { trim: true })
             .render(areas.info, buf);
 
-        let mut unmanaged: Vec<(usize, &str)> = vec![];
-        let mut managed: Vec<(usize, &str)> = vec![];
+        let (unmanaged_idx, managed_idx) = WpaInterfacePrompt::partitioned_indices(self.ifaces);
+        let unmanaged: Vec<(usize, &str)> = unmanaged_idx
+            .iter()
+            .map(|&idx| (idx, self.ifaces[idx].name()))
+            .collect();
+        let managed: Vec<(usize, &str)> = managed_idx
+            .iter()
+            .map(|&idx| (idx, self.ifaces[idx].name()))
+            .collect();
 
-        for (idx, iface) in self.ifaces.iter().enumerate() {
-            if iface.is_managed() {
-                managed.push((idx, iface.name()));
-            } else {
-                unmanaged.push((idx, iface.name()));
-            }
-        }
-
-        let ordered = WpaInterfacePrompt::ordered_iface_indicies(self.ifaces);
-        let selected_idx = ordered.get(self.info.interface_cursor.index).copied();
+        let selected_idx = unmanaged_idx
+            .iter()
+            .chain(managed_idx.iter())
+            .nth(self.info.interface_cursor.index)
+            .copied();
 
         let mut lines: Vec<Line> = vec![];
 

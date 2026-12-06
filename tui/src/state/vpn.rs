@@ -6,124 +6,82 @@ use mannd::{
 };
 
 use crate::{
+    app::WireguardContext,
     keys::KeyAction,
-    state::{AppContext, Component, Cursor, SelectableList, StateCommand, StateResult},
+    state::{AppContext, Cursor, UiCommand},
 };
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum VpnSelection {
-    // Connect,
-    Toggle,
-    Scan,
-    Country,
-    Filter,
-    // isn't a menu option but rather a section
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VpnFocus {
+    Disconnect,
     Files,
-}
-
-impl VpnSelection {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Toggle => "Toggle",
-            Self::Scan => "Scan Files",
-            Self::Country => "Get Countries",
-            Self::Filter => "Filter",
-            Self::Files => "",
-        }
-    }
 }
 
 #[derive(Debug)]
 pub struct VpnState {
-    pub selection: SelectableList<VpnSelection>,
+    pub focus: VpnFocus,
     pub file_cursor: Cursor,
 }
 
 impl Default for VpnState {
     fn default() -> Self {
         Self {
-            selection: Self::get_actions(),
+            focus: VpnFocus::Files,
             file_cursor: Cursor::default(),
         }
     }
 }
 
 impl VpnState {
-    fn get_actions() -> SelectableList<VpnSelection> {
-        SelectableList::new(vec![
-            VpnSelection::Toggle,
-            VpnSelection::Scan,
-            VpnSelection::Country,
-            VpnSelection::Filter,
-            VpnSelection::Files,
-        ])
-    }
-}
-
-impl Component for VpnState {
-    fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> StateResult {
-        if let Some(selected) = self.selection.selected() {
-            match key {
-                KeyAction::Enter => match selected {
-                    VpnSelection::Toggle => {
-                        if ctx.net_ctx.wg_ctx.active {
-                            return StateResult::Command(StateCommand::NetworkAction(
-                                NetworkAction::Wireguard(WireguardAction::Disconnect),
-                            ));
-                        }
-                    }
-                    VpnSelection::Files => {
-                        let mut wg_path = PathBuf::from(WG_DIR);
-                        if let Some(name) = ctx.net_ctx.wg_ctx.names.get(self.file_cursor.index) {
-                            wg_path.push(name);
-                            return StateResult::Command(StateCommand::NetworkAction(
-                                NetworkAction::Wireguard(WireguardAction::Connect(wg_path)),
-                            ));
-                        }
-                    }
-                    _ => {}
-                },
-                KeyAction::Left => match selected {
-                    VpnSelection::Files => {
-                        self.file_cursor.backward_clamped(1);
-                    }
-                    VpnSelection::Toggle => {
-                        self.selection.selected_index = self.selection.items.len() - 2;
-                    }
-                    _ => {
-                        self.selection.prev();
-                    }
-                },
-                KeyAction::Right => match selected {
-                    VpnSelection::Files => {
-                        self.file_cursor
-                            .forward_clamped(1, ctx.net_ctx.wg_ctx.names.len());
-                    }
-                    VpnSelection::Filter => {
-                        self.selection.selected_index = 0;
-                    }
-                    _ => {
-                        self.selection.next();
-                    }
-                },
-                KeyAction::Down => {
-                    if selected == &VpnSelection::Files {
-                        self.file_cursor
-                            .forward_clamped(ctx.vpn_cols, ctx.net_ctx.wg_ctx.names.len());
-                    } else {
-                        self.selection.set(VpnSelection::Files);
-                    }
-                }
-                KeyAction::Up => {
-                    if self.file_cursor.index < ctx.vpn_cols {
-                        self.selection.selected_index = 0;
-                    } else {
-                        self.file_cursor.backward_clamped(ctx.vpn_cols);
-                    }
-                }
-                _ => {}
-            }
+    pub fn sync(&mut self, wg: &WireguardContext) {
+        self.file_cursor.clamp(wg.names.len());
+        if wg.names.is_empty() && wg.active {
+            self.focus = VpnFocus::Disconnect;
         }
-        StateResult::Consumed
+    }
+
+    pub(crate) fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> UiCommand {
+        let wg = &ctx.net_ctx.wg_ctx;
+        let len = wg.names.len();
+        let cols = ctx.vpn_cols.max(1);
+
+        match key {
+            KeyAction::Enter => match self.focus {
+                VpnFocus::Disconnect if wg.active => {
+                    return UiCommand::Network(NetworkAction::Wireguard(
+                        WireguardAction::Disconnect,
+                    ));
+                }
+                VpnFocus::Files => {
+                    if let Some(name) = wg.names.get(self.file_cursor.index) {
+                        let path = PathBuf::from(WG_DIR).join(name);
+                        return UiCommand::Network(NetworkAction::Wireguard(
+                            WireguardAction::Connect(path),
+                        ));
+                    }
+                }
+                VpnFocus::Disconnect => {}
+            },
+            KeyAction::Left if self.focus == VpnFocus::Files => {
+                self.file_cursor.backward_clamped(1);
+            }
+            KeyAction::Right if self.focus == VpnFocus::Files => {
+                self.file_cursor.forward_clamped(1, len);
+            }
+            KeyAction::Down => match self.focus {
+                VpnFocus::Disconnect if len > 0 => self.focus = VpnFocus::Files,
+                VpnFocus::Files => self.file_cursor.forward_clamped(cols, len),
+                VpnFocus::Disconnect => {}
+            },
+            KeyAction::Up if self.focus == VpnFocus::Files => {
+                if self.file_cursor.index < cols {
+                    self.focus = VpnFocus::Disconnect;
+                } else {
+                    self.file_cursor.backward_clamped(cols);
+                }
+            }
+            _ => {}
+        }
+        UiCommand::None
     }
 }

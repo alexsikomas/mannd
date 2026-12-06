@@ -1,16 +1,3 @@
-use postcard::{from_bytes, to_allocvec};
-use ratatui::{DefaultTerminal, layout::Rect};
-use tokio_util::{
-    bytes::Bytes,
-    codec::{Framed, LengthDelimitedCodec},
-};
-use tracing::instrument;
-
-use crate::{
-    components::{layout::get_inner_area, wireguard_ui::VpnMenu},
-    state::{AppContext, PopupType, PromptState, StateCommand, UiState, View, prompts::InfoPrompt},
-    ui::UiContext,
-};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, EventStream};
 use futures::{SinkExt, StreamExt};
 use mannd::{
@@ -19,30 +6,40 @@ use mannd::{
     store::NetworkSummary,
     wireless::{common::NetworkFlags, wpa_supplicant::WpaInterface},
 };
-use tokio::{
-    net::UnixStream,
-    sync::mpsc::{self, Sender},
+use postcard::{from_bytes, to_allocvec};
+use ratatui::{DefaultTerminal, layout::Rect};
+use tokio::net::UnixStream;
+use tokio_util::{
+    bytes::Bytes,
+    codec::{Framed, LengthDelimitedCodec},
+};
+use tracing::instrument;
+
+use crate::{
+    components::{layout::get_inner_area, wireguard_ui::VpnMenu},
+    keys::Keymap,
+    state::{AppContext, EventOutcome, PopupType, PromptState, UiState, View, prompts::InfoPrompt},
+    ui::UiContext,
 };
 
-/// Connection to the mannd daemon
 pub type Backend = Framed<UnixStream, LengthDelimitedCodec>;
 
 pub struct App {
     backend: Backend,
     caps: Capability,
+    keymap: Option<Keymap>,
 }
 
 pub struct AppState {
     should_quit: bool,
     redraw: bool,
-
     caps: Capability,
     net_ctx: NetworkContext,
 }
 
 impl AppState {
     fn new(caps: Capability) -> Self {
-        AppState {
+        Self {
             should_quit: false,
             redraw: true,
             caps,
@@ -52,13 +49,14 @@ impl AppState {
 }
 
 impl App {
-    /// Backend answers with caps
-    pub fn new(backend: Backend, caps: Capability) -> Self {
-        Self { backend, caps }
+    pub const fn new(backend: Backend, caps: Capability, keymap: Keymap) -> Self {
+        Self {
+            backend,
+            caps,
+            keymap: Some(keymap),
+        }
     }
 
-    /// Runs until the user quits or the daemon is lost, the terminal is
-    /// handed back in either case
     #[instrument(err, skip(self))]
     pub async fn run(&mut self) -> Result<(), ManndError> {
         let mut terminal = ratatui::init();
@@ -73,15 +71,14 @@ impl App {
         crossterm::execute!(std::io::stdout(), EnableBracketedPaste)?;
 
         let mut state = AppState::new(self.caps.clone());
-        let mut ui = UiState::new(self.caps.clone())?;
+        let keymap = self.keymap.take().unwrap_or_default();
+        let mut ui = UiState::new(&self.caps, keymap);
         let mut events = EventStream::new();
-        let (sock_tx, mut sock_rx) = mpsc::channel::<Vec<u8>>(32);
 
         while !state.should_quit {
             if state.redraw {
                 if let View::Vpn(_) = &ui.current_view {
-                    let terminal_size = terminal.size()?;
-                    let terminal_area = Rect::from(terminal_size);
+                    let terminal_area = Rect::from(terminal.size()?);
                     let inner_area = get_inner_area(terminal_area);
                     ui.vpn_cols = VpnMenu::build_layout_no_render(inner_area).cols;
                 }
@@ -95,31 +92,28 @@ impl App {
             }
 
             tokio::select! {
-                Some(msg) = sock_rx.recv() => {
-                    self.backend
-                        .send(Bytes::from(msg))
-                        .await
-                        .map_err(|_| lost_connection())?;
-                }
                 frame = self.backend.next() => {
                     let Some(Ok(frame)) = frame else {
                         return Err(lost_connection());
                     };
                     let msg = from_bytes::<NetworkState>(&frame)?;
-                    if let Some(cmd) = handle_state_update(&mut state, &mut ui, msg) {
-                        ui.process_commands([cmd], &state.caps);
-                    }
+                    handle_state_update(&mut state, &mut ui, msg);
                     state.redraw = true;
                 }
                 Some(Ok(event)) = events.next() => {
-                    state.redraw = true;
                     let context = AppContext {
                         net_ctx: &state.net_ctx,
                         wifi_daemon: &state.caps.wifi_daemon,
                         vpn_cols: ui.vpn_cols,
                     };
-                    for action in ui.handle_event(event, &context, &state.caps) {
-                        handle_app_action(action, &mut state, &mut ui, &sock_tx).await;
+                    match ui.handle_event(event, &context, &state.caps) {
+                        EventOutcome::Ignored => {}
+                        EventOutcome::Redraw => state.redraw = true,
+                        EventOutcome::Exit => state.should_quit = true,
+                        EventOutcome::Network(action) => {
+                            state.redraw = true;
+                            send_action(&mut self.backend, &action).await?;
+                        }
                     }
                 }
             }
@@ -129,15 +123,19 @@ impl App {
     }
 }
 
+async fn send_action(backend: &mut Backend, action: &NetworkAction) -> Result<(), ManndError> {
+    let bytes = to_allocvec(action)?;
+    backend
+        .send(Bytes::from(bytes))
+        .await
+        .map_err(|_| lost_connection())
+}
+
 fn lost_connection() -> ManndError {
     ManndError::ConnectionFailed("Lost connection to the mannd daemon".into())
 }
 
-fn handle_state_update(
-    state: &mut AppState,
-    ui: &mut UiState,
-    msg: NetworkState,
-) -> Option<StateCommand> {
+fn handle_state_update(state: &mut AppState, ui: &mut UiState, msg: NetworkState) {
     match msg {
         NetworkState::SetNetworks(aps) => {
             state.net_ctx.networks = aps;
@@ -146,11 +144,26 @@ fn handle_state_update(
         }
         NetworkState::SetWireguardInfo { names, active } => {
             state.net_ctx.wg_ctx = WireguardContext { names, active };
+            if let View::Vpn(vpn_state) = &mut ui.current_view {
+                vpn_state.sync(&state.net_ctx.wg_ctx);
+            }
         }
         NetworkState::SetWpaInterfaces(ifaces) => {
             state.net_ctx.wpa_interfaces = Some(ifaces);
         }
-        NetworkState::Started(process) => return handle_start(ui, &process),
+        NetworkState::Started(Process::WifiConnect) => {
+            ui.should_block = true;
+            ui.push_prompt(PromptState::Info(InfoPrompt::new(
+                "Connecting...".to_string(),
+                PopupType::General,
+            )));
+        }
+        NetworkState::Started(Process::WifiScan) => {
+            ui.push_prompt(PromptState::Info(InfoPrompt::new(
+                "Scanning...".to_string(),
+                PopupType::General,
+            )));
+        }
         NetworkState::Connected(id) => {
             ui.should_block = false;
             for net in &mut state.net_ctx.networks {
@@ -174,7 +187,7 @@ fn handle_state_update(
                 state.net_ctx.networks.insert(0, net);
             }
             sync_wifi_view(state, ui);
-            return Some(StateCommand::ClearPrompts);
+            ui.clear_prompts();
         }
         NetworkState::Disconnected => {
             if let Some(found) = state
@@ -186,7 +199,7 @@ fn handle_state_update(
                 found.flags &= !NetworkFlags::CONNECTED;
             }
             sync_wifi_view(state, ui);
-            return Some(StateCommand::ClearPrompts);
+            ui.clear_prompts();
         }
         NetworkState::ForgotNetwork(id) => {
             if let Some(found) = state.net_ctx.networks.iter().position(|net| net.id == id) {
@@ -201,80 +214,24 @@ fn handle_state_update(
                 }
             }
             sync_wifi_view(state, ui);
-            return Some(StateCommand::ClearPrompts);
+            ui.clear_prompts();
         }
         NetworkState::Failed { process, reason } => {
             if !matches!(process, Process::WifiScan) {
                 ui.should_block = false;
             }
-            return Some(StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
-                reason,
-                PopupType::Error,
-            ))));
+            ui.push_prompt(PromptState::Info(InfoPrompt::new(reason, PopupType::Error)));
         }
-        NetworkState::SetCapabilities(_) | NetworkState::Busy => {}
+        NetworkState::SetCapabilities(_)
+        | NetworkState::Busy
+        | NetworkState::Started(Process::Generic) => {}
     }
-    None
 }
 
 fn sync_wifi_view(state: &AppState, ui: &mut UiState) {
     if let View::Wifi(wifi_state) = &mut ui.current_view {
-        if state.net_ctx.networks.is_empty() {
-            wifi_state.network_cursor.index = 0;
-        } else {
-            wifi_state.network_cursor.index = wifi_state
-                .network_cursor
-                .index
-                .min(state.net_ctx.networks.len() - 1);
-        }
-        wifi_state.refresh_available_actions(&state.net_ctx.networks);
+        wifi_state.sync_networks(&state.net_ctx.networks);
     }
-}
-
-fn handle_start(ui: &mut UiState, process: &Process) -> Option<StateCommand> {
-    match process {
-        Process::WifiConnect => {
-            ui.should_block = true;
-            Some(StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
-                "Connecting...".to_string(),
-                PopupType::General,
-            ))))
-        }
-        Process::WifiScan => Some(StateCommand::Prompt(PromptState::Info(InfoPrompt::new(
-            "Scanning...".to_string(),
-            PopupType::General,
-        )))),
-        Process::Generic => None,
-    }
-}
-
-async fn handle_app_action(
-    action: AppAction,
-    state: &mut AppState,
-    ui: &mut UiState,
-    net_tx: &Sender<Vec<u8>>,
-) {
-    match action {
-        AppAction::Network(action) => match to_allocvec(&action) {
-            Ok(res) => {
-                let _ = net_tx.send(res).await;
-            }
-            Err(e) => tracing::error!("Failed to serialize network action: {e}"),
-        },
-        AppAction::AddPrompt(prompt) => {
-            ui.prompt_stack.push(prompt);
-        }
-        AppAction::Exit => {
-            state.should_quit = true;
-        }
-    }
-}
-
-#[derive(Debug)]
-pub enum AppAction {
-    Network(NetworkAction),
-    AddPrompt(PromptState),
-    Exit,
 }
 
 #[derive(Default)]
@@ -282,7 +239,6 @@ pub struct NetworkContext {
     pub networks: Vec<NetworkSummary>,
     pub wpa_interfaces: Option<Vec<WpaInterface>>,
     pub wg_ctx: WireguardContext,
-    pub netd_files: Vec<String>,
 }
 
 #[derive(Default)]
@@ -309,12 +265,8 @@ mod tests {
     #[test]
     fn connected_success_matches_scanned_row_by_network_id() {
         let mut state = AppState::new(Capability::default());
-        let mut ui = UiState {
-            should_block: true,
-            current_view: View::MainMenu(crate::state::SelectableList::new(vec![])),
-            prompt_stack: vec![],
-            vpn_cols: 0,
-        };
+        let mut ui = UiState::new(&Capability::default(), Keymap::default());
+        ui.should_block = true;
         state.net_ctx.networks = vec![
             summary(
                 "old-net",
@@ -348,12 +300,7 @@ mod tests {
     #[test]
     fn forgot_network_clears_flags_when_nearby_and_removes_when_out_of_range() {
         let mut state = AppState::new(Capability::default());
-        let mut ui = UiState {
-            should_block: false,
-            current_view: View::MainMenu(crate::state::SelectableList::new(vec![])),
-            prompt_stack: vec![],
-            vpn_cols: 0,
-        };
+        let mut ui = UiState::new(&Capability::default(), Keymap::default());
         state.net_ctx.networks = vec![
             summary(
                 "nearby-known",
@@ -387,12 +334,8 @@ mod tests {
     #[test]
     fn connected_success_falls_back_to_ssid_when_profile_pins_a_bssid() {
         let mut state = AppState::new(Capability::default());
-        let mut ui = UiState {
-            should_block: true,
-            current_view: View::MainMenu(crate::state::SelectableList::new(vec![])),
-            prompt_stack: vec![],
-            vpn_cols: 0,
-        };
+        let mut ui = UiState::new(&Capability::default(), Keymap::default());
+        ui.should_block = true;
         state.net_ctx.networks = vec![summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY)];
 
         let pinned = NetworkId::new("home", SecurityKind::Wpa2)

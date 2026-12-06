@@ -706,7 +706,6 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "clap",
- "derive_builder",
  "futures",
  "libc",
  "neli",

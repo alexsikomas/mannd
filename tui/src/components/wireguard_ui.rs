@@ -8,7 +8,7 @@ use ratatui::{
 
 use crate::{
     components::layout::{panel_with_toolbar, selection_style},
-    state::{VpnState, vpn::VpnSelection},
+    state::{VpnState, vpn::VpnFocus},
     ui::{Theme, theme},
 };
 
@@ -83,8 +83,7 @@ impl Widget for VpnMenu<'_> {
                 break;
             }
 
-            let is_selected =
-                selected_item == i && self.state.selection.selected() == Some(&VpnSelection::Files);
+            let is_selected = selected_item == i && self.state.focus == VpnFocus::Files;
             self.render_wg_item(*area, buf, is_selected, i, theme);
         }
     }
@@ -110,7 +109,7 @@ impl VpnMenu<'_> {
             .flex(Flex::Center)
             .split(area);
 
-        let is_block_selected = self.state.selection.selected() != Some(&VpnSelection::Files);
+        let is_block_selected = self.state.focus == VpnFocus::Disconnect;
 
         let opt_block = Block::new()
             .borders(Borders::ALL)
@@ -124,42 +123,18 @@ impl VpnMenu<'_> {
 
         opt_block.render(options_layout[0], buf);
 
-        let layouts = vec![
-            Constraint::Min(0),
-            Constraint::Length(10),
-            Constraint::Length(4),
-            Constraint::Length(13),
-            Constraint::Length(6),
-            Constraint::Min(0),
-        ];
-
-        let btn_areas = Layout::horizontal(layouts)
-            .flex(Flex::Center)
-            .spacing(4)
-            .split(opt_inner);
-
-        let mut btn_styles = [theme.muted.color(); 4];
-
-        // order disconnect -> scan -> countries -> filter
-        if self.state.selection.selected() != Some(&VpnSelection::Files) {
-            btn_styles[self.state.selection.selected_index] = theme.info.color();
-        }
-        if !self.wg_on {
-            btn_styles[0] = theme.muted.color();
-        }
+        let btn_style = if self.wg_on && is_block_selected {
+            theme.info.color()
+        } else if self.wg_on {
+            theme.foreground.color()
+        } else {
+            theme.muted.color()
+        };
 
         Line::from("Disconnect")
-            .style(btn_styles[0])
-            .render(btn_areas[1], buf);
-        Line::from("Scan")
-            .style(btn_styles[1])
-            .render(btn_areas[2], buf);
-        Line::from("Get Countries")
-            .style(btn_styles[2])
-            .render(btn_areas[3], buf);
-        Line::from("Filter")
-            .style(btn_styles[3])
-            .render(btn_areas[4], buf);
+            .centered()
+            .style(btn_style)
+            .render(opt_inner, buf);
     }
 
     // To reduce the amount of times this is performed this needs to be run

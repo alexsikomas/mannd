@@ -1,4 +1,7 @@
-use mannd::{config::ThemePalette, error::ManndError};
+use mannd::{
+    config::{ThemeConfig, ThemePalette},
+    error::ManndError,
+};
 use ratatui::{
     Frame,
     style::{Color, Modifier, Style},
@@ -9,7 +12,6 @@ use std::sync::OnceLock;
 use tracing::instrument;
 
 use crate::{
-    SETTINGS,
     components::{
         main_menu::MainMenu, password_prompt::PasswordPrompt, popup_prompt::PopupPrompt,
         wifi_menu::Connection, wireguard_ui::VpnMenu, wpa_interface_ui::WpaInterfaceUi,
@@ -29,23 +31,15 @@ pub fn theme() -> &'static Theme {
 }
 
 impl Theme {
-    /// Reads config toml from a predefined location and sets the
-    /// global value of `THEME`
-    #[instrument(err)]
-    pub fn new() -> Result<(), ManndError> {
-        let config = SETTINGS.get().ok_or(ManndError::OperationFailed(
-            "SETTINGS not initialised".into(),
-        ))?;
-        let selected = &config.theme.selected;
-
+    #[instrument(err, skip(config))]
+    pub fn init(config: &ThemeConfig) -> Result<(), ManndError> {
+        let selected = &config.selected;
         let palette = config
-            .theme
             .palettes
             .get(selected.as_str())
             .ok_or_else(|| ManndError::SectionNotFound(selected.clone()))?;
 
         let theme = Theme::try_from(palette)?;
-
         if THEME.set(theme).is_err() {
             tracing::info!("Theme has already been initialised");
         }
