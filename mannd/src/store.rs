@@ -20,19 +20,20 @@ use derive_builder::Builder;
 use postcard::{from_bytes, to_allocvec};
 use redb::{
     Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, TableDefinition, TableError,
+    ReadableTableMetadata, TableDefinition, TableError, backends::FileBackend,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs::{self, Permissions},
-    os::unix::fs::{PermissionsExt, chown},
+    fs,
+    io::{self, ErrorKind},
 };
 use tracing::instrument;
 
 use crate::{
     context,
     error::ManndError,
+    safe_fs::SafeDir,
     wireless::{
         common::NetworkFlags,
         wifi_config::{BandType, MacRandomization},
@@ -51,14 +52,26 @@ impl ManndStore {
     #[instrument(err)]
     pub fn init() -> Result<Self, ManndError> {
         let ctx = context();
-        fs::create_dir_all(&ctx.storage)?;
-        chown(&ctx.storage, Some(ctx.uid), None)?;
-
-        // holds saved passphrases, so only the owner may read it
-        let path = ctx.storage.join("mannd.redb");
-        let database = Database::create(&path)?;
-        chown(&path, Some(ctx.uid), None)?;
-        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, ctx.uid)?;
+        let owner = unsafe { libc::geteuid() };
+        let state_dir = storage.ensure_private_subdir("daemon", owner)?;
+        let file = match state_dir.open_private_file("mannd.redb", owner) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let mut file = state_dir.create_private_file("mannd.redb", owner)?;
+                match storage.open_read_file("mannd.redb") {
+                    Ok(mut old_file) => {
+                        io::copy(&mut old_file, &mut file)?;
+                        file.sync_all()?;
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                file
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let database = Database::builder().create_with_backend(FileBackend::new(file)?)?;
 
         Ok(ManndStore { database })
     }

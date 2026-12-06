@@ -4,12 +4,12 @@
 
 use std::{
     collections::HashMap,
-    fs::read_to_string,
+    ffi::OsStr,
     io::{self, Write},
-    path::Path,
+    path::{Component, Path},
 };
 
-use crate::error::ManndError;
+use crate::{error::ManndError, safe_fs::SafeDir, store::WG_DIR};
 
 pub struct WgConfig {
     pub sections: HashMap<String, HashMap<String, String>>,
@@ -17,9 +17,13 @@ pub struct WgConfig {
 
 impl WgConfig {
     pub fn parse(path: &Path) -> Result<Self, ManndError> {
-        let ini_str = read_to_string(path)
+        const MAX_CONFIG_SIZE: usize = 1024 * 1024;
+        let filename = profile_filename(path)?;
+        let directory = SafeDir::open_system_dir(Path::new(WG_DIR))?;
+        let contents = directory
+            .read_root_file_to_string(filename, MAX_CONFIG_SIZE)
             .map_err(|_| ManndError::FileNotFound(path.display().to_string()))?;
-        Ok(Self::parse_str(&ini_str))
+        Ok(Self::parse_str(&contents))
     }
 
     pub fn parse_str(conf: &str) -> Self {
@@ -87,10 +91,56 @@ impl WgConfig {
     }
 }
 
+fn profile_filename(path: &Path) -> Result<&str, ManndError> {
+    let components: Vec<_> = path.components().collect();
+    let filename = match components.as_slice() {
+        [Component::Normal(filename)] => filename,
+        [
+            Component::RootDir,
+            Component::Normal(etc),
+            Component::Normal(wireguard),
+            Component::Normal(filename),
+        ] if etc == &OsStr::new("etc") && wireguard == &OsStr::new("wireguard") => filename,
+        _ => {
+            return Err(ManndError::OperationFailed(
+                "WireGuard profile must be a filename under /etc/wireguard".into(),
+            ));
+        }
+    };
+
+    let filename = filename.to_str().ok_or_else(|| {
+        ManndError::OperationFailed("WireGuard profile name is not valid UTF-8".into())
+    })?;
+    if !filename.ends_with(".conf") || filename == ".conf" {
+        return Err(ManndError::OperationFailed(
+            "WireGuard profile must have a .conf extension".into(),
+        ));
+    }
+    Ok(filename)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn profile_paths_only_select_wireguard_filenames() {
+        assert_eq!(
+            profile_filename(Path::new("/etc/wireguard/home.conf")).unwrap(),
+            "home.conf"
+        );
+        assert_eq!(profile_filename(Path::new("home.conf")).unwrap(), "home.conf");
+
+        for path in [
+            "/etc/shadow",
+            "../../etc/wireguard/home.conf",
+            "/etc/wireguard/../../etc/shadow.conf",
+            "/etc/wireguard/nested/home.conf",
+            "/etc/wireguard/home.txt",
+        ] {
+            assert!(profile_filename(Path::new(path)).is_err(), "{path}");
+        }
+    }
     #[test]
     fn parses_sections_comments_whitespace_and_values_with_equals() {
         let config = WgConfig::parse_str(

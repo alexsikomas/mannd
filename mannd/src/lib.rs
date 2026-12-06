@@ -11,7 +11,7 @@
 //! To avoid users needing to edit the dbus security policy & fragmenting the backend between `iwd` and `wpa_supplicant` the backend binaries must be run as root.
 //!
 //! ### File Ownership
-//! Because the daemon runs as root, the files it creates (logs, app state, the socket) would be owned by root. Every binary is therefore told which user it serves, the daemon through its required `--target-uid` argument, and uses [`chown`](std::os::unix::fs::chown) to hand what it creates to that user.
+//! Because the daemon runs as root, it receives the UID it serves through `--target-uid`. User storage paths are opened component-by-component without following symlinks, and ownership changes apply to opened descriptors.
 //!
 //! ## Paths
 //! Fail-fast approach, when an essential hardcoded path cannot be resolved panic.
@@ -21,7 +21,7 @@
 //!  | Unix Socket       | Hardcoded      | [`UNIX_SOCK_PATH`]                                                       |
 //!  | WG Files          | Hardcoded (\*) | [`WG_DIR`](crate::store::WG_DIR)                                         |
 //!  | App Config        | Dynamic        | `$HOME/.config/mannd/settings.conf`                                      |
-//!  | App State & Logs  | Configurable   | `storage.path` in the app config, by default `$HOME/.local/state/mannd`  |
+//!  | App State & Logs  | Configurable   | `storage.path` beneath the user's home, by default `$HOME/.local/state/mannd` |
 //!
 //! (\*) May become a field in the configuration file in the future
 //!
@@ -54,6 +54,7 @@ pub mod config;
 pub mod controller;
 pub mod error;
 pub mod netlink;
+mod safe_fs;
 pub mod state;
 pub mod store;
 pub mod systemd;
