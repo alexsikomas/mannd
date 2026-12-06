@@ -42,6 +42,8 @@ use crate::{
 
 const APP_STATE_KEY: &str = "app_state";
 const WPA_STATE_KEY: &str = "wpa_state";
+const DB_FILE_NAME: &str = "mannd.redb";
+const DB_BACKUP_NAME: &str = "mannd.redb.bak";
 
 #[derive(Debug)]
 pub struct ManndStore {
@@ -55,29 +57,75 @@ impl ManndStore {
         let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, ctx.uid)?;
         let owner = unsafe { libc::geteuid() };
         let state_dir = storage.ensure_private_subdir("daemon", owner)?;
-        let file = match state_dir.open_private_file("mannd.redb", owner) {
+        Self::init_in_dir(&state_dir, Some(&storage), owner)
+    }
+
+    fn init_in_dir(
+        state_dir: &SafeDir,
+        legacy_dir: Option<&SafeDir>,
+        owner: u32,
+    ) -> Result<Self, ManndError> {
+        let file = match state_dir.open_private_file(DB_FILE_NAME, owner) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                let mut file = state_dir.create_private_file("mannd.redb", owner)?;
-                match storage.open_read_file("mannd.redb") {
-                    Ok(mut old_file) => {
-                        io::copy(&mut old_file, &mut file)?;
-                        file.sync_all()?;
+                let mut file = state_dir.create_private_file(DB_FILE_NAME, owner)?;
+                if let Some(legacy_dir) = legacy_dir {
+                    match legacy_dir.open_read_file(DB_FILE_NAME) {
+                        Ok(mut old_file) => {
+                            io::copy(&mut old_file, &mut file)?;
+                            file.sync_all()?;
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
                 }
                 file
             }
             Err(e) => return Err(e.into()),
         };
-        let database = Database::builder().create_with_backend(FileBackend::new(file)?)?;
 
-        Ok(ManndStore { database })
+        let store = match Self::open_and_validate(file) {
+            Ok(store) => store,
+            Err(e) if is_incompatible_store_error(&e) => {
+                tracing::warn!(
+                    "Incompatible store format in {DB_FILE_NAME}, backing up to {DB_BACKUP_NAME}: {e}"
+                );
+                state_dir.rename_file(DB_FILE_NAME, DB_BACKUP_NAME)?;
+                let fresh = state_dir.create_private_file(DB_FILE_NAME, owner)?;
+                let database = Database::builder().create_with_backend(FileBackend::new(fresh)?)?;
+                Self { database }
+            }
+            Err(e) => return Err(e),
+        };
+
+        Ok(store)
     }
 
-    pub fn init_from_db(database: Database) -> Self {
+    fn open_and_validate(file: fs::File) -> Result<Self, ManndError> {
+        let database = Database::builder().create_with_backend(FileBackend::new(file)?)?;
+        let store = Self { database };
+        let _ = store.read_key::<ApplicationState>(APPLICATION_TABLE, APP_STATE_KEY)?;
+        let _ = store.read_key::<WpaState>(APPLICATION_TABLE, WPA_STATE_KEY)?;
+        Ok(store)
+    }
+
+    #[must_use]
+    pub const fn init_from_db(database: Database) -> Self {
         Self { database }
+    }
+}
+
+fn is_incompatible_store_error(err: &ManndError) -> bool {
+    match err {
+        ManndError::Postcard(_)
+        | ManndError::RedbDatabase(
+            redb::DatabaseError::UpgradeRequired(_)
+            | redb::DatabaseError::Storage(redb::StorageError::Corrupted(_)),
+        ) => true,
+        ManndError::RedbDatabase(redb::DatabaseError::Storage(redb::StorageError::Io(io_err))) => {
+            io_err.kind() == ErrorKind::InvalidData
+        }
+        _ => false,
     }
 }
 
@@ -86,6 +134,7 @@ const APPLICATION_TABLE: TableDefinition<String, &[u8]> = TableDefinition::new("
 /// All state here is taken from the last
 /// time the app was run
 #[derive(Debug, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct ApplicationState {
     pub wg_running: bool,
     /// Networks that have been connected to
@@ -93,14 +142,6 @@ pub struct ApplicationState {
     pub saved_networks: Vec<NetworkInfo>,
 }
 
-impl Default for ApplicationState {
-    fn default() -> Self {
-        Self {
-            wg_running: false,
-            saved_networks: vec![],
-        }
-    }
-}
 
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct WpaState {
@@ -192,8 +233,8 @@ pub struct WgMeta {
 
 /// Wiregard store
 impl ManndStore {
-    /// Searches WG_DIR for .conf file, returning a hashmap of the filename
-    /// and metadata information in the form of WgMeta, country field is
+    /// Searches `WG_DIR` for .conf file, returning a hashmap of the filename
+    /// and metadata information in the form of `WgMeta`, country field is
     /// uninitialised
     #[instrument(err, skip(self))]
     pub fn write_wg_files(&self) -> Result<(), ManndError> {
@@ -251,10 +292,10 @@ impl ManndStore {
                             ..*data
                         };
                         let meta_bytes = to_allocvec(&meta)?;
-                        table.insert(file.to_string(), meta_bytes.as_slice())?;
+                        table.insert(file.clone(), meta_bytes.as_slice())?;
                     } else {
                         let meta_bytes = to_allocvec(&data)?;
-                        table.insert(file.to_string(), meta_bytes.as_slice())?;
+                        table.insert(file.clone(), meta_bytes.as_slice())?;
                     }
                 } else {
                     let meta_bytes = to_allocvec(&data)?;
@@ -358,14 +399,14 @@ impl From<u16> for Ghz {
     }
 }
 
-impl Into<&'static str> for Ghz {
-    fn into(self) -> &'static str {
-        match self {
-            Self::Two => "2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462 2467 2472",
-            Self::Five => {
+impl From<Ghz> for &'static str {
+    fn from(val: Ghz) -> Self {
+        match val {
+            Ghz::Two => "2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462 2467 2472",
+            Ghz::Five => {
                 "5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700 5720 5745 5765 5785 5805 5825"
             }
-            Self::Six => {
+            Ghz::Six => {
                 "5955 5975 5995 6015 6035 6055 6075 6095 6115 6135 6155 6175 6195 6215 6235 6255 6275 6295 6315 6335 6355 6375 6395 6415 6435 6455 6475 6495 6515 6535 6555 6575 6595 6615 6635 6655 6675 6695 6715 6735 6755 6775 6795 6815 6835 6855 6875 6895 6915 6935 6955 6975 6995 7015 7035 7055 7075 7095 7115"
             }
         }
@@ -416,7 +457,8 @@ pub enum NetworkSecurity {
 }
 
 impl NetworkSecurity {
-    pub fn key_string(&self) -> &'static str {
+    #[must_use]
+    pub const fn key_string(&self) -> &'static str {
         match self {
             Self::Open => "open",
             Self::Owe => "owe",
@@ -434,8 +476,8 @@ pub enum SaePwe {
 }
 
 pub trait ReadTransactionExt {
-    fn open_table_opt<'a, K, V>(
-        &'a self,
+    fn open_table_opt<K, V>(
+        &self,
         table: TableDefinition<'_, K, V>,
     ) -> Result<Option<ReadOnlyTable<K, V>>, TableError>
     where
@@ -444,8 +486,8 @@ pub trait ReadTransactionExt {
 }
 
 impl ReadTransactionExt for ReadTransaction {
-    fn open_table_opt<'a, K, V>(
-        &'a self,
+    fn open_table_opt<K, V>(
+        &self,
         table: TableDefinition<'_, K, V>,
     ) -> Result<Option<ReadOnlyTable<K, V>>, TableError>
     where
@@ -530,5 +572,67 @@ mod tests {
                 .active_interface_name
                 .is_none()
         );
+    }
+
+    #[test]
+    fn incompatible_app_state_backs_up_and_recreates_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let root = SafeDir::open_home(dir.path(), owner).unwrap();
+        let state_dir = root.ensure_private_subdir("daemon", owner).unwrap();
+
+        let db_path = dir.path().join("daemon").join(DB_FILE_NAME);
+        let bak_path = dir.path().join("daemon").join(DB_BACKUP_NAME);
+
+        {
+            let file = state_dir.create_private_file(DB_FILE_NAME, owner).unwrap();
+            let database = Database::builder()
+                .create_with_backend(FileBackend::new(file).unwrap())
+                .unwrap();
+            let write = database.begin_write().unwrap();
+            {
+                let mut table = write.open_table(APPLICATION_TABLE).unwrap();
+                table
+                    .insert(APP_STATE_KEY.to_string(), [0xff_u8, 0xff].as_slice())
+                    .unwrap();
+            }
+            write.commit().unwrap();
+        }
+
+        let store = ManndStore::init_in_dir(&state_dir, None, owner).unwrap();
+        assert!(db_path.exists());
+        assert!(bak_path.exists());
+
+        let backup_db = Database::open(&bak_path).unwrap();
+        let read = backup_db.begin_read().unwrap();
+        let table = read.open_table(APPLICATION_TABLE).unwrap();
+        assert_eq!(
+            table.get(APP_STATE_KEY.to_string()).unwrap().unwrap().value(),
+            [0xff_u8, 0xff].as_slice()
+        );
+
+        let app_state = store.get_app_state().unwrap();
+        assert!(!app_state.wg_running);
+        assert!(app_state.saved_networks.is_empty());
+    }
+
+    #[test]
+    fn corrupt_redb_file_backs_up_and_recreates_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let root = SafeDir::open_home(dir.path(), owner).unwrap();
+        let state_dir = root.ensure_private_subdir("daemon", owner).unwrap();
+
+        let db_path = dir.path().join("daemon").join(DB_FILE_NAME);
+        let bak_path = dir.path().join("daemon").join(DB_BACKUP_NAME);
+        {
+            let mut file = state_dir.create_private_file(DB_FILE_NAME, owner).unwrap();
+            io::Write::write_all(&mut file, b"not a valid redb file").unwrap();
+        }
+
+        let store = ManndStore::init_in_dir(&state_dir, None, owner).unwrap();
+        assert!(db_path.exists());
+        assert_eq!(fs::read(&bak_path).unwrap(), b"not a valid redb file");
+        assert!(store.get_app_state().unwrap().saved_networks.is_empty());
     }
 }

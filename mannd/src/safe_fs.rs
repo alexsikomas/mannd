@@ -17,7 +17,7 @@ use std::{
     path::{Component, Path},
 };
 
-pub(crate) struct SafeDir {
+pub struct SafeDir {
     file: File,
     uid: u32,
 }
@@ -237,6 +237,24 @@ impl SafeDir {
         let file =
             self.open_file_cstr(&name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600)?;
         Ok(file)
+    }
+
+    pub(crate) fn rename_file(&self, from: &str, to: &str) -> io::Result<()> {
+        let from = component_name(std::ffi::OsStr::new(from))?;
+        let to = component_name(std::ffi::OsStr::new(to))?;
+        // SAFETY: both names are live NUL-terminated strings and self.file is a live dir fd.
+        let result = unsafe {
+            libc::renameat(
+                self.file.as_raw_fd(),
+                from.as_ptr(),
+                self.file.as_raw_fd(),
+                to.as_ptr(),
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn ensure_user_subdir_name(&self, name: &std::ffi::OsStr, owner: u32) -> io::Result<Self> {
