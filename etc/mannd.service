@@ -6,6 +6,24 @@ After=dbus.service iwd.service wpa_supplicant.service
 Type=simple
 ExecStart=/usr/local/libexec/mannd-socket --target-uid=@UID@
 Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths="@HOME@"
+ReadWritePaths="@HOME@" /run
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_NET_ADMIN
 
 [Install]
 WantedBy=multi-user.target

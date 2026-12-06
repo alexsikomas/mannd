@@ -107,9 +107,21 @@ startup() {
         return 1
     fi
 
-    # the daemon serves a single user, the one enabling the service
-    sed "s/@UID@/$(id -u)/" ./etc/mannd.service | sudo tee "${UNIT_PATH}" >/dev/null \
-        || { echo "Error: Failed to write ${UNIT_PATH}" >&2; return 1; }
+    target_uid=$(id -u)
+    home_dir=$(getent passwd "$target_uid" | cut -d: -f6) || {
+        echo "Error: Could not resolve the target user's home directory." >&2
+        return 1
+    }
+    if [[ "$home_dir" != /* || "$home_dir" == *$'\n'* || "$home_dir" == *'"'* || "$home_dir" == *'\\'* ]]; then
+        echo "Error: The target user's home path cannot be represented in the service unit." >&2
+        return 1
+    fi
+    unit_home=${home_dir//%/%%}
+    unit_home=${unit_home//&/\\&}
+    unit_home=${unit_home//|/\\|}
+
+    # The daemon needs write access only to its user's home and runtime socket.
+    sed -e "s/@UID@/${target_uid}/" -e "s|@HOME@|${unit_home}|" ./etc/mannd.service | sudo tee "${UNIT_PATH}" >/dev/null || { echo "Error: Failed to write ${UNIT_PATH}" >&2; return 1; }
     sudo systemctl daemon-reload
     sudo systemctl enable --now "${UNIT}" || { echo "Error: Failed to enable ${UNIT}" >&2; return 1; }
     echo "Enabled ${UNIT}"
