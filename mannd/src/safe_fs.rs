@@ -35,6 +35,12 @@ impl SafeDir {
         home_dir.ensure_relative(relative, uid)
     }
 
+    pub(crate) fn open_system_dir(path: &Path) -> io::Result<Self> {
+        let dir = Self::open_absolute(path, 0)?;
+        verify_dir(&dir.file, 0, false)?;
+        Ok(dir)
+    }
+
     fn open_absolute(path: &Path, uid: u32) -> io::Result<Self> {
         if !path.is_absolute() {
             return Err(invalid_path());
@@ -123,6 +129,30 @@ impl SafeDir {
 
     pub(crate) fn read_to_string(&self, name: &str, max_bytes: usize) -> io::Result<String> {
         let mut file = self.open_read_file(name)?;
+        let mut contents = String::new();
+        Read::by_ref(&mut file)
+            .take(max_bytes.saturating_add(1) as u64)
+            .read_to_string(&mut contents)?;
+        if contents.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "configuration file is too large",
+            ));
+        }
+        Ok(contents)
+    }
+
+    pub(crate) fn read_root_file_to_string(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> io::Result<String> {
+        let mut file = self.open_read_file(name)?;
+        let metadata = file.metadata()?;
+        if metadata.uid() != 0 || metadata.nlink() != 1 || metadata.mode() & 0o022 != 0 {
+            return Err(permission_denied());
+        }
+
         let mut contents = String::new();
         Read::by_ref(&mut file)
             .take(max_bytes.saturating_add(1) as u64)
