@@ -207,7 +207,18 @@ fn handle_success(
             for net in &mut state.net_ctx.networks {
                 net.flags.remove(NetworkFlags::CONNECTED);
             }
-            if let Some(found) = state.net_ctx.networks.iter().position(|net| net.id == id) {
+            // A profile may pin a BSSID that the scanned row does not carry.
+            let found = state
+                .net_ctx
+                .networks
+                .iter()
+                .position(|net| net.id == id)
+                .or_else(|| {
+                    state.net_ctx.networks.iter().position(|net| {
+                        net.id.ssid == id.ssid && net.id.security == id.security
+                    })
+                });
+            if let Some(found) = found {
                 let mut net = state.net_ctx.networks.remove(found);
                 net.flags |= NetworkFlags::CONNECTED | NetworkFlags::KNOWN;
                 state.net_ctx.networks.insert(0, net);
@@ -411,5 +422,28 @@ mod tests {
         );
         assert_eq!(state.net_ctx.networks.len(), 1);
         assert_eq!(state.net_ctx.networks[0].id.ssid, "nearby-known");
+    }
+
+    #[test]
+    fn connected_success_falls_back_to_ssid_when_profile_pins_a_bssid() {
+        let mut state = AppState::new(Capability::default());
+        let mut ui = UiState {
+            should_block: true,
+            current_view: View::MainMenu(crate::state::SelectableList::new(vec![])),
+            prompt_stack: vec![],
+            vpn_cols: 0,
+        };
+        state.net_ctx.networks = vec![summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY)];
+
+        let pinned = NetworkId::new("home", SecurityKind::Wpa2)
+            .with_pinned_bssid(Some("00:11:22:33:44:55".to_string()));
+        handle_success(&mut state, &mut ui, Success::Connected(pinned));
+
+        assert_eq!(state.net_ctx.networks.len(), 1);
+        assert!(
+            state.net_ctx.networks[0]
+                .flags
+                .contains(NetworkFlags::CONNECTED | NetworkFlags::KNOWN)
+        );
     }
 }
