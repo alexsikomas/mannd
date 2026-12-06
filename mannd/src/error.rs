@@ -27,6 +27,8 @@ pub enum ManndError {
     AttrTypeBuilder(#[from] neli::genl::AttrTypeBuilderError),
     #[error("Rtm Builder Error: {0}")]
     RtmMsgBuilder(#[from] neli::rtnl::RtmsgBuilderError),
+    #[error("Fibmsg Builder Error: {0}")]
+    FibmsgBuilder(#[from] neli::rtnl::FibmsgBuilderError),
     #[error("Nlmsg Builder Error: {0}")]
     NlmsgBuilder(#[from] neli::nl::NlmsghdrBuilderError),
     #[error("Genlmsg Builder Error: {0}")]

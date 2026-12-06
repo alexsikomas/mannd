@@ -15,6 +15,7 @@
 	bash
 	rust-analyzer
 	rustfmt
+	wireguard-tools
       ];
       shellHook = ''
 	echo $(rustc --version)

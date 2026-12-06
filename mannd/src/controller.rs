@@ -5,9 +5,9 @@
 //! ## Backends
 //! - General Wi-Fi
 //!     - [iwd](crate::wireless::iwd)
-//!     - [wpa_supplicant](crate::wireless::wpa_supplicant)
+//!     - [`wpa_supplicant`](crate::wireless::wpa_supplicant)
 //! - Other
-//!     - [WireGuard](crate::wireguard)
+//!     - [`WireGuard`](crate::wireguard)
 
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
@@ -32,7 +32,7 @@ use zbus::{Connection, proxy::SignalStream};
 
 /// Used for matching when we don't have the full data
 /// or don't want to send the full data like [`Capabilities`](crate::state::network::Capability)
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum WifiDaemonType {
     Iwd,
     Wpa,
@@ -144,13 +144,15 @@ impl Controller {
     }
 
     #[instrument(err, skip(self))]
-    pub async fn connect_wireguard_conf(&self, file: &Path) -> Result<(), ManndError> {
-        match &self.wg {
-            Some(wg) => {
-                wg.connect_conf(file)?;
-                Ok(())
-            }
-            _ => Err(ManndError::WgAccess),
+    /// Connects a configuration, starting the interface if it isn't running
+    pub async fn connect_wireguard_conf(&mut self, file: &Path) -> Result<(), ManndError> {
+        if self.wg.is_none() {
+            self.start_wireguard().await?;
+        }
+
+        match &mut self.wg {
+            Some(wg) => wg.connect_conf(file).await,
+            None => Err(ManndError::WgAccess),
         }
     }
 
@@ -212,7 +214,7 @@ impl Controller {
     pub async fn remove_wireguard_iface(&mut self) -> Result<(), ManndError> {
         match &mut self.wg {
             Some(wg) => {
-                wg.delete_interface().await?;
+                wg.disconnect().await?;
                 self.wg = None;
                 Ok(())
             }
@@ -229,7 +231,7 @@ impl Controller {
             }
             Some(WirelessAdapter::Wpa(_wpa)) => {}
             None => {}
-        };
+        }
         Ok(())
     }
 }
@@ -244,7 +246,7 @@ impl Controller {
             Err(ManndError::NetworkNotFound))
     }
 
-    pub fn get_wifi_daemon_type(&self) -> Option<WifiDaemonType> {
+    pub const fn get_wifi_daemon_type(&self) -> Option<WifiDaemonType> {
         match self.wifi {
             Some(WirelessAdapter::Iwd(_)) => Some(WifiDaemonType::Iwd),
             Some(WirelessAdapter::Wpa(_)) => Some(WifiDaemonType::Wpa),
@@ -252,7 +254,7 @@ impl Controller {
         }
     }
 
-    pub fn is_wireguard_connected(&self) -> bool {
+    pub const fn is_wireguard_connected(&self) -> bool {
         self.wg.is_some()
     }
 }
