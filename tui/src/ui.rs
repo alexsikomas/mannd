@@ -221,12 +221,12 @@ impl ThemeRgb {
         let mut new_col = [0u8; 3];
 
         for (i, c) in col.iter().enumerate() {
-            let res: u8;
-            if percent > 0.0 {
-                res = (f32::from(*c) + (255.0 - f32::from(*c)) * percent).round() as u8;
+            
+            let res: u8 = if percent > 0.0 {
+                (f32::from(*c) + (255.0 - f32::from(*c)) * percent).round() as u8
             } else {
-                res = (f32::from(*c) * (1.0 + percent)).round() as u8;
-            }
+                (f32::from(*c) * (1.0 + percent)).round() as u8
+            };
             new_col[i] = res;
         }
 

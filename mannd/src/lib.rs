@@ -139,7 +139,7 @@ where
     F: FnOnce(&mut GlobalState),
 {
     let mut state_lock = APP_STATE.write().unwrap();
-    state_lock.as_mut().map_or(false, |state| {
+    state_lock.as_mut().is_some_and(|state| {
         modifier(state);
         true
     })

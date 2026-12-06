@@ -13,13 +13,12 @@ pub async fn get_prop_from_proxy<'a, T>(
 where
     T: DeserializeOwned + Type,
 {
-    proxy
-        .get_property::<T>(prop)
-        .await
-        .map_err(|e| ManndError::OperationFailed(format!(
+    proxy.get_property::<T>(prop).await.map_err(|e| {
+        ManndError::OperationFailed(format!(
             "Could not read property '{prop}' at {}: {e}",
             proxy.path()
-        )))
+        ))
+    })
 }
 
 bitflags! {
