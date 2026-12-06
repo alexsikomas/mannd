@@ -126,14 +126,11 @@ impl Controller {
 
     #[instrument(err, skip(self))]
     pub async fn connect_wireguard_conf(&mut self, file: &Path) -> Result<(), ManndError> {
-        if self.wg.is_none() {
-            self.wg = Some(Wireguard::new().await?);
-        }
-
-        match &mut self.wg {
-            Some(wg) => wg.connect_conf(file).await,
-            None => Err(ManndError::WgAccess),
-        }
+        let wg = match &mut self.wg {
+            Some(wg) => wg,
+            None => self.wg.insert(Wireguard::new().await?),
+        };
+        wg.connect_conf(file).await
     }
 
     pub async fn networkd_status(&self) -> bool {

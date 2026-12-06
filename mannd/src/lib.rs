@@ -163,7 +163,9 @@ pub fn context() -> &'static GlobalContext {
 fn uid_to_home(uid: u32) -> Result<PathBuf, ManndError> {
     let pwd = unsafe { libc::getpwuid(uid) };
     if pwd.is_null() {
-        return Err(ManndError::UidHome);
+        return Err(ManndError::OperationFailed(format!(
+            "UID {uid} has no home directory"
+        )));
     }
     let home_str = unsafe { CStr::from_ptr((*pwd).pw_dir) };
     Ok(PathBuf::from(home_str.to_string_lossy().into_owned()))

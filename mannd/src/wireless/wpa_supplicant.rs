@@ -318,7 +318,9 @@ impl WpaSupplicant {
             WpaInterface::Managed(m) if m.name == ifname => Some(m.clone()),
             _ => None,
         }) else {
-            return Err(ManndError::WpaRemoveNotFound);
+            return Err(ManndError::OperationFailed(format!(
+                "WPA interface '{ifname}' could not be found"
+            )));
         };
 
         let root_proxy = self.root_proxy().await?;
@@ -362,7 +364,9 @@ impl WpaSupplicant {
 
     async fn active_interface_proxy(&self) -> Result<Proxy<'_>, ManndError> {
         let Some(interface) = &self.active_interface else {
-            return Err(ManndError::WpaNoInterfaces);
+            return Err(ManndError::OperationFailed(
+                "wpa_supplicant has no interfaces".into(),
+            ));
         };
 
         Ok(Proxy::new(
@@ -376,7 +380,9 @@ impl WpaSupplicant {
 
     async fn active_interface_props_proxy(&self) -> Result<Proxy<'_>, ManndError> {
         let Some(interface) = &self.active_interface else {
-            return Err(ManndError::WpaNoInterfaces);
+            return Err(ManndError::OperationFailed(
+                "wpa_supplicant has no interfaces".into(),
+            ));
         };
 
         Ok(Proxy::new(
@@ -685,7 +691,11 @@ impl WpaSupplicant {
             .await?;
 
         if let Some(scan_interval) = config.wpa.scan_interval_sec {
-            let interval_i32 = i32::try_from(scan_interval)?;
+            let interval_i32 = i32::try_from(scan_interval).map_err(|_| {
+                ManndError::InvalidPropertyFormat(format!(
+                    "scan_interval_sec out of range: {scan_interval}"
+                ))
+            })?;
             proxy.set_property("ScanInterval", interval_i32).await?;
         }
 
@@ -940,7 +950,11 @@ impl WpaSupplicant {
             (security, _) if !security.is_supported() => {
                 return Err(ManndError::UnsupportedSecurity(security));
             }
-            _ => return Err(ManndError::InvalidSecurityType),
+            _ => {
+                return Err(ManndError::InvalidPropertyFormat(
+                    "Credentials do not match security type".into(),
+                ));
+            }
         }
 
         if let Some(freq) = &profile.options.pref_ghz {
@@ -956,7 +970,9 @@ impl WpaSupplicant {
         validate_profile(profile)?;
 
         if self.active_interface.is_none() {
-            return Err(ManndError::WpaNoInterfaces);
+            return Err(ManndError::OperationFailed(
+                "wpa_supplicant has no interfaces".into(),
+            ));
         }
 
         let body = Self::build_add_network_body(profile)?;

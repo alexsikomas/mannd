@@ -458,7 +458,7 @@ impl Iwd {
                 return Ok(path);
             }
         }
-        Err(ManndError::DeviceNotFound(
+        Err(ManndError::OperationFailed(
             "Could not find a device, is iwd installed?".to_string(),
         ))
     }

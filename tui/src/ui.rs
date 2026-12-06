@@ -197,10 +197,17 @@ impl TryFrom<&str> for ThemeRgb {
                 "expected #RRGGBB hex colour, got: {value}"
             )));
         }
+        let parse_hex = |s: &str| {
+            u8::from_str_radix(s, 16).map_err(|_| {
+                ManndError::InvalidPropertyFormat(format!(
+                    "expected #RRGGBB hex colour, got: {value}"
+                ))
+            })
+        };
         Ok(ThemeRgb {
-            red: u8::from_str_radix(&value[1..=2], 16)?,
-            green: u8::from_str_radix(&value[3..=4], 16)?,
-            blue: u8::from_str_radix(&value[5..=6], 16)?,
+            red: parse_hex(&value[1..=2])?,
+            green: parse_hex(&value[3..=4])?,
+            blue: parse_hex(&value[5..=6])?,
         })
     }
 }

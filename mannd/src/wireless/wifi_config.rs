@@ -3,7 +3,7 @@ use crate::{
     wireless::common::NetworkFlags,
 };
 use serde::{Deserialize, Serialize};
-use std::{cmp::Ordering, io::ErrorKind};
+use std::cmp::Ordering;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WifiConfig {
@@ -23,21 +23,13 @@ impl WifiConfig {
         let ctx = context();
         let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, ctx.uid)?;
 
-        let raw = match storage.read_to_string("wifi.conf", MAX_CONFIG_SIZE) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                let serial = ron::to_string(&Self::default())
-                    .map_err(|e| ManndError::InvalidPropertyFormat(e.to_string()))?;
-                match storage.create_user_file("wifi.conf", serial.as_bytes(), ctx.uid) {
-                    Ok(()) => return Ok(Self::default()),
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                        storage.read_to_string("wifi.conf", MAX_CONFIG_SIZE)?
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let raw = storage.read_or_create_user_file(
+            "wifi.conf",
+            MAX_CONFIG_SIZE,
+            ctx.uid,
+            true,
+            || ron::to_string(&Self::default()).expect("default WifiConfig serializes"),
+        )?;
 
         if raw.trim().is_empty() {
             return Ok(Self::default());

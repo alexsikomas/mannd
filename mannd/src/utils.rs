@@ -4,13 +4,7 @@
 //!
 //! Can be used by the frontend aswell.
 
-use std::{
-    ffi::CString,
-    fmt::Write,
-    fs,
-    net::IpAddr,
-    path::{Component, PathBuf},
-};
+use std::{ffi::CString, fmt::Write, fs, net::IpAddr, path::PathBuf};
 
 use tracing::{Level, instrument};
 use tracing_subscriber::FmtSubscriber;
@@ -32,23 +26,17 @@ pub fn setup_logging(path: PathBuf, max_log_level: Level, uid: u32) -> Result<()
     let relative = path
         .strip_prefix(&ctx.storage)
         .map_err(|_| ManndError::OperationFailed("Log path must be within storage".to_string()))?;
-    let parts: Vec<_> = relative.components().collect();
-    let Some(Component::Normal(name)) = parts.last() else {
+    let parent_rel = relative
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    let Some(name) = relative.file_name().and_then(std::ffi::OsStr::to_str) else {
         return Err(ManndError::OperationFailed("Invalid log path".to_string()));
     };
-    let name = name
-        .to_str()
-        .ok_or_else(|| ManndError::OperationFailed("Log path is not valid UTF-8".to_string()))?;
-    let mut parent = storage;
-    for component in &parts[..parts.len() - 1] {
-        let Component::Normal(name) = component else {
-            return Err(ManndError::OperationFailed("Invalid log path".to_string()));
-        };
-        let name = name.to_str().ok_or_else(|| {
-            ManndError::OperationFailed("Log path is not valid UTF-8".to_string())
-        })?;
-        parent = parent.ensure_user_subdir(name, uid)?;
-    }
+    let parent = if parent_rel.as_os_str().is_empty() {
+        storage
+    } else {
+        storage.ensure_relative(parent_rel, uid)?
+    };
     let log_file = parent.open_log_file(name, uid)?;
 
     let subscriber = FmtSubscriber::builder()
@@ -76,12 +64,14 @@ pub fn ssid_to_hex(ssid: &str) -> String {
 
 #[instrument(err)]
 pub(crate) fn get_index(interface: &str) -> Result<u32, ManndError> {
-    let name =
-        CString::new(interface).map_err(|_| ManndError::DeviceNotFound(interface.to_owned()))?;
+    let name = CString::new(interface)
+        .map_err(|_| ManndError::OperationFailed(format!("Device not found: {interface}")))?;
     // SAFETY: CString guarantees the NUL-terminated input required by libc.
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     if index == 0 {
-        return Err(ManndError::DeviceNotFound(interface.to_owned()));
+        return Err(ManndError::OperationFailed(format!(
+            "Device not found: {interface}"
+        )));
     }
     Ok(index)
 }
@@ -102,7 +92,8 @@ pub fn list_interfaces() -> Vec<String> {
 
 #[instrument(err)]
 pub fn str_to_ip(inp: &str) -> Result<IpAddr, ManndError> {
-    inp.parse().map_err(|_| ManndError::StrToIp)
+    inp.parse()
+        .map_err(|_| ManndError::InvalidPropertyFormat(format!("invalid IP address: {inp}")))
 }
 
 pub fn validate_profile(profile: &NetworkProfile) -> Result<(), ManndError> {

@@ -59,7 +59,7 @@ impl WgConfig {
         let directory = SafeDir::open_system_dir(Path::new(WG_DIR))?;
         let contents = directory
             .read_root_file_to_string(filename, MAX_CONFIG_SIZE)
-            .map_err(|_| ManndError::FileNotFound(path.display().to_string()))?;
+            .map_err(|e| ManndError::OperationFailed(format!("{}: {e}", path.display())))?;
         Ok(Self::parse_str(&contents))
     }
 
@@ -152,9 +152,11 @@ impl WgConfig {
         self.interface
             .mtu
             .as_deref()
-            .map(str::parse)
+            .map(|m| {
+                m.parse()
+                    .map_err(|_| ManndError::InvalidPropertyFormat(format!("invalid MTU: {m}")))
+            })
             .transpose()
-            .map_err(Into::into)
     }
 
     // `wg setconf` rejects wg-quick keys (Address, DNS, MTU) and requires FwMark
@@ -215,7 +217,9 @@ fn parse_prefixes(list: &str) -> Result<Vec<(IpAddr, u8)>, ManndError> {
             let prefix = match prefix.is_empty() {
                 true if addr.is_ipv4() => 32,
                 true => 128,
-                false => prefix.parse()?,
+                false => prefix.parse().map_err(|_| {
+                    ManndError::InvalidPropertyFormat(format!("invalid prefix: {prefix}"))
+                })?,
             };
             Ok((addr, prefix))
         })

@@ -72,10 +72,10 @@ impl ManndStore {
         };
 
         let store = match Self::open_and_validate(file) {
-            Ok(store) => store,
-            Err(e) if is_incompatible_store_error(&e) => {
+            Ok(Some(store)) => store,
+            Ok(None) => {
                 tracing::warn!(
-                    "Incompatible store format in {DB_FILE_NAME}, backing up to {DB_BACKUP_NAME}: {e}"
+                    "Incompatible store format in {DB_FILE_NAME}, backing up to {DB_BACKUP_NAME}"
                 );
                 state_dir.rename_file(DB_FILE_NAME, DB_BACKUP_NAME)?;
                 let fresh = state_dir.create_private_file(DB_FILE_NAME, owner)?;
@@ -88,12 +88,28 @@ impl ManndStore {
         Ok(store)
     }
 
-    fn open_and_validate(file: fs::File) -> Result<Self, ManndError> {
-        let database = Database::builder().create_with_backend(FileBackend::new(file)?)?;
+    fn open_and_validate(file: fs::File) -> Result<Option<Self>, ManndError> {
+        let database = match Database::builder().create_with_backend(FileBackend::new(file)?) {
+            Ok(database) => database,
+            Err(e) if is_incompatible_db_error(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
         let store = Self { database };
-        let _ = store.read_key::<ApplicationState>(APPLICATION_TABLE, APP_STATE_KEY)?;
-        let _ = store.read_key::<WpaState>(APPLICATION_TABLE, WPA_STATE_KEY)?;
-        Ok(store)
+        for check in [
+            store
+                .read_key::<ApplicationState>(APPLICATION_TABLE, APP_STATE_KEY)
+                .map(|_| ()),
+            store
+                .read_key::<WpaState>(APPLICATION_TABLE, WPA_STATE_KEY)
+                .map(|_| ()),
+        ] {
+            match check {
+                Ok(()) => {}
+                Err(ManndError::Postcard(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(store))
     }
 
     #[must_use]
@@ -102,14 +118,11 @@ impl ManndStore {
     }
 }
 
-fn is_incompatible_store_error(err: &ManndError) -> bool {
+fn is_incompatible_db_error(err: &redb::DatabaseError) -> bool {
     match err {
-        ManndError::Postcard(_)
-        | ManndError::RedbDatabase(
-            redb::DatabaseError::UpgradeRequired(_)
-            | redb::DatabaseError::Storage(redb::StorageError::Corrupted(_)),
-        ) => true,
-        ManndError::RedbDatabase(redb::DatabaseError::Storage(redb::StorageError::Io(io_err))) => {
+        redb::DatabaseError::UpgradeRequired(_)
+        | redb::DatabaseError::Storage(redb::StorageError::Corrupted(_)) => true,
+        redb::DatabaseError::Storage(redb::StorageError::Io(io_err)) => {
             io_err.kind() == ErrorKind::InvalidData
         }
         _ => false,
