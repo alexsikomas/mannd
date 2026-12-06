@@ -45,6 +45,11 @@ pub struct WpaSupplicant {
     conn: Connection,
 }
 
+struct ConnectedNetwork {
+    id: NetworkId,
+    bssid: Option<String>,
+}
+
 impl WifiBackend for WpaSupplicant {
     async fn scan_networks(&self) -> Result<Option<SignalStream<'static>>, ManndError> {
         // Subscribe before triggering the scan so a fast ScanDone signal isn't missed.
@@ -64,81 +69,68 @@ impl WifiBackend for WpaSupplicant {
 
     #[instrument(err, skip(self))]
     async fn get_networks(&self) -> Result<Vec<NetworkSummary>, ManndError> {
-        let nearby = self
+        let saved_profiles = with_state(|state| state.app.saved_networks.clone()).unwrap_or_default();
+        let known_ids = self.known_identities(&saved_profiles).await;
+        let connected = self.connected_identity(&saved_profiles).await;
+        let show_hidden = with_state(|state| state.wifi_config.ui.show_hidden_networks)
+            .unwrap_or(false);
+
+        let mut by_id: HashMap<NetworkId, (NetworkSummary, u16)> = HashMap::default();
+        for bss in self
             .get_interface_prop::<Vec<OwnedObjectPath>>("BSSs")
-            .await?;
-
-        if nearby.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let saved_nets = with_state(|state| state.app.saved_networks.clone());
-        let (is_conn, path) = self.is_connected().await?;
-
-        let conn_bssid = if let Some(ref saved) = saved_nets
-            && is_conn
+            .await?
         {
-            let proxy = self.get_network_proxy(path).await?;
-            let conn_info =
-                get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "Properties").await?;
+            let (mut info, freq) = self.get_bss_info(bss).await?;
 
-            let conn_ssid: &str = conn_info
-                .get("ssid")
-                .ok_or_else(|| {
-                    ManndError::OperationFailed("Getting ssid from connected network".into())
-                })?
-                .try_into()?;
-            let conn_ssid: String = conn_ssid.trim_matches('"').to_string();
-
-            saved
-                .iter()
-                .find(|s| s.id.ssid == conn_ssid)
-                .and_then(|s| s.id.pinned_bssid.clone())
-        } else {
-            None
-        };
-
-        let mut by_ssid: HashMap<String, (NetworkSummary, u16)> = HashMap::default();
-        for network in nearby {
-            let (mut info, freq) = self.get_bss_info(network).await?;
-
-            if conn_bssid.is_some() && info.seen_bssid == conn_bssid {
-                info.flags |= NetworkFlags::KNOWN | NetworkFlags::CONNECTED;
-                by_ssid.insert(info.id.ssid.clone(), (info, freq));
-                continue;
-            }
-
-            if with_state(|state| Arc::clone(&state.wifi_config).ui.show_hidden_networks)
-                == Some(false)
-                && (info.id.ssid.is_empty() || info.id.ssid.as_bytes().iter().all(|&v| v == 0))
+            if !show_hidden
+                && (info.id.ssid.is_empty()
+                    || info.id.ssid.as_bytes().iter().all(|&v| v == 0))
             {
                 continue;
             }
 
-            if let Some(prev) = by_ssid.get_mut(&info.id.ssid) {
-                if prev
-                    .0
-                    .flags
-                    .contains(NetworkFlags::KNOWN | NetworkFlags::CONNECTED)
-                {
-                    continue;
-                }
-
-                if freq > prev.1 {
-                    prev.0 = info;
-                    prev.1 = freq;
-                }
-            } else {
-                if let Some(ref saved) = saved_nets
-                    && saved.iter().any(|n| n.id == info.id)
-                {
-                    info.flags |= NetworkFlags::KNOWN;
-                }
-                by_ssid.insert(info.id.ssid.clone(), (info, freq));
+            let is_connected = connected
+                .as_ref()
+                .is_some_and(|conn| conn.bssid.is_some() && conn.bssid == info.seen_bssid);
+            if is_connected
+                && let Some(conn) = &connected
+            {
+                info.id = conn.id.clone();
             }
+
+            if known_ids.contains(&info.id) || is_connected {
+                info.flags |= NetworkFlags::KNOWN;
+            }
+            if is_connected {
+                info.flags |= NetworkFlags::CONNECTED;
+            }
+
+            Self::merge_summary(&mut by_id, info, freq);
         }
 
-        let mut res: Vec<NetworkSummary> = by_ssid.into_values().map(|(n, _)| n).collect();
+        // Known identities stay listed even when no matching BSS is nearby.
+        for id in known_ids {
+            by_id.entry(id.clone()).or_insert_with(|| {
+                (
+                    NetworkSummary {
+                        id,
+                        flags: NetworkFlags::KNOWN,
+                        signal_dbm: None,
+                        seen_bssid: None,
+                        freq_mhz: None,
+                    },
+                    0,
+                )
+            });
+        }
+
+        if let Some(conn) = connected
+            && let Some((summary, _)) = by_id.get_mut(&conn.id)
+        {
+            summary.flags |= NetworkFlags::KNOWN | NetworkFlags::CONNECTED;
+        }
+
+        let mut res: Vec<NetworkSummary> = by_id.into_values().map(|(n, _)| n).collect();
         with_state(|state| {
             state
                 .wifi_config
@@ -181,20 +173,35 @@ impl WifiBackend for WpaSupplicant {
             return Err(ManndError::UnsupportedSecurity(id.security));
         }
 
+        let saved = with_state(|state| {
+            state
+                .app
+                .saved_networks
+                .iter()
+                .find(|p| p.id == *id)
+                .cloned()
+        })
+        .flatten();
+
         let network_paths = self
             .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
             .await?;
 
         let mut net_path = None;
         for path in network_paths {
-            if self.get_known_ssid(&path).await? == id.ssid {
+            if self.known_network_id(&path).await.as_ref() == Some(id) {
                 net_path = Some(path);
                 break;
             }
         }
 
-        let Some(path) = net_path else {
-            return Err(ManndError::NetworkNotFound);
+        let path = match net_path {
+            Some(path) => path,
+            // The supplicant may have been restarted and lost the profile.
+            None => match saved {
+                Some(profile) => self.add_network(&profile).await?,
+                None => return Err(ManndError::NetworkNotFound),
+            },
         };
 
         self.select_and_wait_connected(&path).await
@@ -213,8 +220,11 @@ impl WifiBackend for WpaSupplicant {
             .await?;
 
         for net_path in known {
-            let cur_ssid = self.get_known_ssid(&net_path).await?;
-            if cur_ssid == id.ssid {
+            let matches = self
+                .known_network_id(&net_path)
+                .await
+                .is_some_and(|known_id| known_id == *id);
+            if matches {
                 self.call_interface_method_noreply("RemoveNetwork", net_path)
                     .await?;
             }
@@ -274,10 +284,8 @@ impl WpaSupplicant {
         }
 
         let mut result: Vec<WpaInterface> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
 
         for phy in &phys_interfaces {
-            seen.insert(phy.clone());
             if let Some(managed) = managed_by_name.remove(phy) {
                 result.push(WpaInterface::Managed(managed));
             } else {
@@ -476,6 +484,150 @@ impl WpaSupplicant {
         Ok((is_conn, cur_network))
     }
 
+    async fn network_properties(
+        &self,
+        path: &OwnedObjectPath,
+    ) -> Result<HashMap<String, OwnedVariant>, ManndError> {
+        let proxy = self.get_network_proxy(path.clone()).await?;
+        get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "Properties").await
+    }
+
+    fn identity_from_properties(
+        properties: &HashMap<String, OwnedVariant>,
+    ) -> Option<NetworkId> {
+        let ssid = properties
+            .get("ssid")
+            .and_then(|v| <&str>::try_from(v).ok())
+            .map(|s| s.trim_matches('"').to_string())?;
+        if ssid.is_empty() {
+            return None;
+        }
+
+        let security = properties
+            .get("key_mgmt")
+            .and_then(|v| <&str>::try_from(v).ok())
+            .map_or(SecurityKind::Open, Self::classify_key_mgmt_string);
+        let pinned_bssid = properties
+            .get("bssid")
+            .and_then(|v| <&str>::try_from(v).ok())
+            .map(|s| s.trim_matches('"').to_ascii_lowercase());
+
+        Some(NetworkId::new(ssid, security).with_pinned_bssid(pinned_bssid))
+    }
+
+    fn classify_key_mgmt_string(key_mgmt: &str) -> SecurityKind {
+        let tokens: Vec<String> = key_mgmt
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect();
+        if tokens.is_empty() || tokens.iter().any(|t| t.eq_ignore_ascii_case("NONE")) {
+            return SecurityKind::Open;
+        }
+        Self::classify_key_mgmt_tokens(&tokens)
+    }
+
+    /// Identities saved by the app plus profiles already registered in the supplicant.
+    async fn known_identities(&self, saved: &[NetworkProfile]) -> HashSet<NetworkId> {
+        let mut ids: HashSet<NetworkId> = saved.iter().map(|p| p.id.clone()).collect();
+
+        let paths = match self.get_interface_prop::<Vec<OwnedObjectPath>>("Networks").await {
+            Ok(paths) => paths,
+            Err(e) => {
+                tracing::warn!("Could not read supplicant networks: {e}");
+                return ids;
+            }
+        };
+
+        for path in paths {
+            match self.network_properties(&path).await {
+                Ok(props) => {
+                    if let Some(id) = Self::identity_from_properties(&props) {
+                        ids.insert(id);
+                    }
+                }
+                Err(e) => tracing::warn!("Could not read network properties: {e}"),
+            }
+        }
+        ids
+    }
+
+    /// Identity of the completed connection together with the BSSID in use, if known.
+    async fn connected_identity(&self, saved: &[NetworkProfile]) -> Option<ConnectedNetwork> {
+        let (is_conn, path) = match self.is_connected().await {
+            Ok(res) => res,
+            Err(e) => {
+                tracing::warn!("Could not determine the current network: {e}");
+                return None;
+            }
+        };
+        if !is_conn {
+            return None;
+        }
+
+        let properties = self.network_properties(&path).await.ok()?;
+        let id = Self::identity_from_properties(&properties)?;
+        let id = saved
+            .iter()
+            .find(|p| p.id.ssid == id.ssid && p.id.security == id.security)
+            .map_or(id, |p| p.id.clone());
+
+        let bssid = match self
+            .get_interface_prop::<OwnedObjectPath>("CurrentBSS")
+            .await
+        {
+            Ok(bss_path) if bss_path != OwnedObjectPath::from(ObjectPath::from_str_unchecked("/")) => {
+                let proxy = Proxy::new(
+                    &self.conn,
+                    self.service.clone(),
+                    bss_path,
+                    "fi.w1.wpa_supplicant1.BSS",
+                )
+                .await
+                .ok()?;
+                get_prop_from_proxy::<Vec<u8>>(&proxy, "BSSID")
+                    .await
+                    .ok()
+                    .map(wpa_bssid_to_string)
+                    .map(|bssid| bssid.to_ascii_lowercase())
+            }
+            _ => None,
+        };
+
+        Some(ConnectedNetwork { id, bssid })
+    }
+
+    /// Merges a BSS into `by_id`, keeping the connected entry or the strongest signal.
+    fn merge_summary(
+        by_id: &mut HashMap<NetworkId, (NetworkSummary, u16)>,
+        info: NetworkSummary,
+        freq: u16,
+    ) {
+        match by_id.entry(info.id.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                let (current, current_freq) = occupied.get_mut();
+                let connected = info.flags.contains(NetworkFlags::CONNECTED);
+                if connected || (!current.flags.contains(NetworkFlags::CONNECTED) && freq > *current_freq)
+                {
+                    let flags = current.flags | info.flags;
+                    *current = NetworkSummary { flags, ..info };
+                    *current_freq = freq;
+                } else {
+                    current.flags |= info.flags;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert((info, freq));
+            }
+        }
+    }
+
+    async fn known_network_id(&self, path: &OwnedObjectPath) -> Option<NetworkId> {
+        self.network_properties(path)
+            .await
+            .ok()
+            .and_then(|props| Self::identity_from_properties(&props))
+    }
+
     /// Select the active interface according to:
     ///   1. `preferred_interface` from config
     ///   2. `preferred_name` argument (last session's persisted name)
@@ -574,18 +726,6 @@ impl WpaSupplicant {
         let proxy = self.root_proxy().await?;
         let interface_path: OwnedObjectPath = proxy.call("CreateInterface", &body).await?;
         Ok(ManagedInterface::new(ifname.into(), interface_path))
-    }
-
-    // Known network only returns SSID
-    #[instrument(err, skip(self))]
-    async fn get_known_ssid(&self, net_path: &OwnedObjectPath) -> Result<String, ManndError> {
-        let proxy = self.get_network_proxy(net_path.clone()).await?;
-        let properties =
-            get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "Properties").await?;
-        match properties.get("ssid").map(|v| &**v) {
-            Some(Variant::Str(s)) => Ok(s.as_str().trim_matches('"').to_string()),
-            _ => Err(ManndError::NetworkNotFound),
-        }
     }
 
     /// Used for nearby networks that may not have been connected to yet
@@ -1099,6 +1239,72 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(string_property(&owe, "key_mgmt"), "OWE");
+    }
+
+    #[test]
+    fn reads_identity_from_supplicant_network_properties() {
+        let props = HashMap::from([
+            (
+                "ssid".to_string(),
+                Variant::new("\"corp-roam\"").try_to_owned().unwrap(),
+            ),
+            (
+                "key_mgmt".to_string(),
+                Variant::new("WPA-EAP").try_to_owned().unwrap(),
+            ),
+        ]);
+        assert_eq!(
+            WpaSupplicant::identity_from_properties(&props),
+            Some(NetworkId::new("corp-roam", SecurityKind::Enterprise))
+        );
+
+        let pinned = HashMap::from([
+            (
+                "ssid".to_string(),
+                Variant::new("\"home\"").try_to_owned().unwrap(),
+            ),
+            (
+                "key_mgmt".to_string(),
+                Variant::new("WPA-PSK").try_to_owned().unwrap(),
+            ),
+            (
+                "bssid".to_string(),
+                Variant::new("00:11:22:33:44:AA").try_to_owned().unwrap(),
+            ),
+        ]);
+        assert_eq!(
+            WpaSupplicant::identity_from_properties(&pinned),
+            Some(
+                NetworkId::new("home", SecurityKind::Wpa2)
+                    .with_pinned_bssid(Some("00:11:22:33:44:aa".to_string()))
+            )
+        );
+
+        assert!(WpaSupplicant::identity_from_properties(&HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn classifies_supplicant_key_mgmt_strings() {
+        assert_eq!(
+            WpaSupplicant::classify_key_mgmt_string("NONE"),
+            SecurityKind::Open
+        );
+        assert_eq!(
+            WpaSupplicant::classify_key_mgmt_string(""),
+            SecurityKind::Open
+        );
+        assert_eq!(
+            WpaSupplicant::classify_key_mgmt_string("WPA-PSK SAE"),
+            SecurityKind::Wpa3Transition
+        );
+        assert_eq!(
+            WpaSupplicant::classify_key_mgmt_string("WPA-EAP"),
+            SecurityKind::Enterprise
+        );
+        assert_eq!(
+            WpaSupplicant::classify_key_mgmt_string("WEP"),
+            SecurityKind::Unsupported
+        );
     }
 
     #[test]

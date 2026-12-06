@@ -75,20 +75,13 @@ impl WifiBackend for Iwd {
         let nearby_raw: Vec<(OwnedObjectPath, i16)> =
             station.call("GetOrderedNetworks", &()).await?;
 
-        if nearby_raw.is_empty() {
-            return Ok(vec![]);
+        let mut by_id: HashMap<NetworkId, NetworkSummary> = HashMap::default();
+        for (path, signal_dbm) in nearby_raw {
+            let info = self.get_ap_info(path, Some(signal_dbm)).await?;
+            Self::merge_summary(&mut by_id, info);
         }
 
-        let mut nearby_info: Vec<NetworkSummary> = vec![];
-        for ap in nearby_raw {
-            nearby_info.push(self.get_ap_info(ap.0, Some(ap.1)).await?);
-        }
-
-        let mut by_ssid: HashMap<String, NetworkSummary> = nearby_info
-            .into_iter()
-            .map(|n| (n.id.ssid.clone(), n))
-            .collect();
-
+        // Known networks are listed even when they are out of range.
         let obj_proxy = ObjectManagerProxy::new(&self.conn, self.service.clone(), "/").await?;
         for (_path, interfaces) in obj_proxy.get_managed_objects().await? {
             let Some(props) = interfaces.get("net.connman.iwd.KnownNetwork") else {
@@ -107,21 +100,24 @@ impl WifiBackend for Iwd {
                 .map(std::string::ToString::to_string)
                 .unwrap_or_default();
 
-            if !ssid.is_empty() {
-                by_ssid
-                    .entry(ssid.clone())
-                    .and_modify(|n| n.flags.insert(NetworkFlags::KNOWN))
-                    .or_insert_with(|| NetworkSummary {
-                        id: NetworkId::new(ssid, Self::iwd_type_to_security(&sec_str)),
-                        flags: NetworkFlags::KNOWN,
-                        signal_dbm: None,
-                        seen_bssid: None,
-                        freq_mhz: None,
-                    });
+            if ssid.is_empty() {
+                continue;
             }
+
+            let id = NetworkId::new(ssid, Self::iwd_type_to_security(&sec_str));
+            Self::merge_summary(
+                &mut by_id,
+                NetworkSummary {
+                    id,
+                    flags: NetworkFlags::KNOWN,
+                    signal_dbm: None,
+                    seen_bssid: None,
+                    freq_mhz: None,
+                },
+            );
         }
 
-        let mut networks: Vec<NetworkSummary> = by_ssid.into_values().collect();
+        let mut networks: Vec<NetworkSummary> = by_id.into_values().collect();
         with_state(|state| {
             state
                 .wifi_config
@@ -425,6 +421,32 @@ impl Iwd {
         })
     }
 
+    /// Merges `info` into `by_id`, preferring a connected entry then the strongest signal.
+    fn merge_summary(by_id: &mut HashMap<NetworkId, NetworkSummary>, info: NetworkSummary) {
+        match by_id.entry(info.id.clone()) {
+            std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                let current = occupied.get_mut();
+                if current.flags.contains(NetworkFlags::CONNECTED)
+                    && !info.flags.contains(NetworkFlags::CONNECTED)
+                {
+                    current.flags |= info.flags;
+                    return;
+                }
+                let stronger = info.signal_dbm.unwrap_or(i16::MIN)
+                    > current.signal_dbm.unwrap_or(i16::MIN);
+                if info.flags.contains(NetworkFlags::CONNECTED) || stronger {
+                    let flags = current.flags | info.flags;
+                    *current = NetworkSummary { flags, ..info };
+                } else {
+                    current.flags |= info.flags;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(info);
+            }
+        }
+    }
+
     /// Returns the first iwd Device object path found, or an error if none exists.
     async fn get_first_device(
         conn: &Connection,
@@ -578,5 +600,40 @@ mod tests {
 
         let other = Iwd::map_iwd_error_name("net.connman.iwd.NotConnected", Some("no link"));
         assert!(matches!(other, ManndError::ConnectionFailed(ref s) if s.contains("no link")));
+    }
+
+    fn summary(ssid: &str, security: SecurityKind, flags: NetworkFlags, signal: Option<i16>) -> NetworkSummary {
+        NetworkSummary {
+            id: NetworkId::new(ssid, security),
+            flags,
+            signal_dbm: signal,
+            seen_bssid: None,
+            freq_mhz: None,
+        }
+    }
+
+    #[test]
+    fn merge_keeps_distinct_security_modes_and_prefers_connected_then_signal() {
+        let mut by_id: HashMap<NetworkId, NetworkSummary> = HashMap::default();
+        Iwd::merge_summary(&mut by_id, summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-70)));
+        Iwd::merge_summary(&mut by_id, summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-40)));
+        Iwd::merge_summary(&mut by_id, summary("home", SecurityKind::Open, NetworkFlags::NEARBY, Some(-90)));
+        assert_eq!(by_id.len(), 2);
+
+        let wpa2 = &by_id[&NetworkId::new("home", SecurityKind::Wpa2)];
+        assert_eq!(wpa2.signal_dbm, Some(-40));
+
+        // A weaker signal that is known replaces the stronger one.
+        Iwd::merge_summary(
+            &mut by_id,
+            summary("home", SecurityKind::Wpa2, NetworkFlags::KNOWN, None),
+        );
+        Iwd::merge_summary(
+            &mut by_id,
+            summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-20)),
+        );
+        let wpa2 = &by_id[&NetworkId::new("home", SecurityKind::Wpa2)];
+        assert!(wpa2.flags.contains(NetworkFlags::KNOWN | NetworkFlags::NEARBY));
+        assert_eq!(wpa2.signal_dbm, Some(-20));
     }
 }
