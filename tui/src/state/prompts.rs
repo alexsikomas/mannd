@@ -209,12 +209,22 @@ impl PskConnectionPrompt {
             }
         }
 
-        let credentials = match id.security {
-            SecurityKind::Open | SecurityKind::Owe => WifiCredentials::None,
-            _ => WifiCredentials::Passphrase(Secret::new(self.password.value.clone())),
-        };
+        let credentials = Self::credentials_for(id.security, &self.password.value);
 
         NetworkProfile::new(id, credentials, options)
+    }
+
+    /// A 64 character hex string is a raw PSK, anything else is a passphrase.
+    fn credentials_for(security: SecurityKind, password: &str) -> WifiCredentials {
+        match security {
+            SecurityKind::Open | SecurityKind::Owe => WifiCredentials::None,
+            SecurityKind::Wpa2
+                if password.len() == 64 && password.as_bytes().iter().all(u8::is_ascii_hexdigit) =>
+            {
+                WifiCredentials::PskHex(Secret::new(password))
+            }
+            _ => WifiCredentials::Passphrase(Secret::new(password)),
+        }
     }
 }
 
@@ -466,5 +476,30 @@ impl WpaInterfacePrompt {
 
         unmanaged.extend(managed);
         unmanaged
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derives_credentials_from_security_and_password() {
+        assert!(matches!(
+            PskConnectionPrompt::credentials_for(SecurityKind::Open, "ignored"),
+            WifiCredentials::None
+        ));
+        assert!(matches!(
+            PskConnectionPrompt::credentials_for(SecurityKind::Wpa2, "short-pass"),
+            WifiCredentials::Passphrase(_)
+        ));
+        assert!(matches!(
+            PskConnectionPrompt::credentials_for(SecurityKind::Wpa2, &"a".repeat(64)),
+            WifiCredentials::PskHex(_)
+        ));
+        assert!(matches!(
+            PskConnectionPrompt::credentials_for(SecurityKind::Wpa3Sae, &"a".repeat(64)),
+            WifiCredentials::Passphrase(_)
+        ));
     }
 }
