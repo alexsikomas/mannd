@@ -7,9 +7,7 @@ edition = "2024"
 bitflags = { workspace = true }
 derive_builder = { workspace = true }
 futures = { workspace = true }
-futures-timer = { workspace = true }
 neli = { version = "0.7.1", features = ["async", "tokio"] }
-neli-proc-macros = "0.2.1"
 postcard = { workspace = true }
 redb = "4.5.0"
 serde = { workspace = true }
@@ -18,25 +16,12 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tokio-stream = "0.1.17"
 tracing = { workspace = true }
-tracing-error = { workspace = true }
 tracing-subscriber = { workspace = true }
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy", "service", "object-manager"] }
-zbus_systemd = { version = "0.26201.0", features = [
-    "network1",
-    "resolve1",
-    "systemd1",
-] }
-nyquest = { version = "0.4.0", default-features = false, features = ["async"] }
 tempfile = "3.26.0"
 clap = { version = "4.6.0", features = ["derive"] }
 libc = { workspace = true }
 ron = "0.12.1"
-
-[dev-dependencies]
-mockall = "0.14.0"
-
-[target.'cfg(target_os = "linux")']
-rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
 [lints]
 workspace = true

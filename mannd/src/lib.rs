@@ -34,9 +34,6 @@
 //!
 //! It should be noted that the frontend also uses this error type.
 
-#![warn(clippy::pedantic)]
-#![warn(clippy::nursery)]
-
 use std::{
     ffi::CStr,
     path::PathBuf,

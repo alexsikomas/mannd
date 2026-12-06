@@ -25,8 +25,7 @@ use neli::{
     utils::Groups,
 };
 use tracing::{Level, instrument};
-use tracing_error::ErrorLayer;
-use tracing_subscriber::{FmtSubscriber, layer::SubscriberExt};
+use tracing_subscriber::FmtSubscriber;
 
 use crate::{
     context,
@@ -73,17 +72,8 @@ pub fn setup_logging(path: PathBuf, max_log_level: Level, uid: u32) -> Result<()
         .with_line_number(true)
         .finish();
 
-    let subscriber = subscriber.with(ErrorLayer::default());
-
-    match tracing::subscriber::set_global_default(subscriber) {
-        Err(e) => {
-            tracing::error!(
-                "{e}\nCould not set the default subscriber! Continuing without logging."
-            );
-            Err(ManndError::OperationFailed(e.to_string()))
-        }
-        _ => Ok(()),
-    }
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|e| ManndError::OperationFailed(e.to_string()))
 }
 
 #[must_use]
