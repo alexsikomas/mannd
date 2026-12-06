@@ -1,15 +1,11 @@
-use neli::consts::nl::{NlType, NlTypeWrapper, NlmF};
+use neli::consts::nl::{NlType, NlmF};
 use neli::consts::rtnl::{
     Arphrd, FrAct, Frattr, Frf, Ifa, Ifla, IflaInfo, RtAddrFamily, RtTable, Rta, Rtm,
 };
-use neli::nl::{NlPayload, NlmsghdrBuilder};
+use neli::nl::NlPayload;
 use neli::router::asynchronous::NlRouter;
-use neli::rtnl::{
-    FibmsgBuilder, IfaddrmsgBuilder, Ifinfomsg, IfinfomsgBuilder, RtattrBuilder, RtmsgBuilder,
-};
-use neli::socket::asynchronous::NlSocketHandle;
+use neli::rtnl::{FibmsgBuilder, IfaddrmsgBuilder, IfinfomsgBuilder, RtattrBuilder, RtmsgBuilder};
 use neli::types::{Buffer, RtBuffer};
-use neli::utils::Groups;
 use neli::{FromBytesWithInput, Size, ToBytes};
 use std::{fmt::Debug, net::IpAddr};
 
@@ -24,45 +20,12 @@ fn octets(ip: IpAddr) -> Vec<u8> {
     }
 }
 
-pub struct NlRouterWrapper {
+pub(crate) struct NlRouterWrapper {
     router: NlRouter,
 }
 
-pub trait NetlinkHandle {
-    fn start_wireguard_interface(&self, name: &str)
-    -> impl Future<Output = Result<(), ManndError>>;
-    fn check_interface_state(&self, name: &str) -> impl Future<Output = Result<bool, ManndError>>;
-    fn delete_interface(
-        &self,
-        name: &str,
-        index: u32,
-    ) -> impl Future<Output = Result<(), ManndError>>;
-    fn set_interface_addr(
-        &self,
-        index: u32,
-        ips: &[(IpAddr, u8)],
-    ) -> impl Future<Output = Result<(), ManndError>>;
-    fn set_interface_mtu(
-        &self,
-        index: u32,
-        mtu: u32,
-    ) -> impl Future<Output = Result<(), ManndError>>;
-    fn set_interface_state(
-        &self,
-        index: u32,
-        go_up: bool,
-    ) -> impl Future<Output = Result<(), ManndError>>;
-    fn route_through_tunnel(
-        &self,
-        index: u32,
-        table: u8,
-        routes: &[(IpAddr, u8)],
-    ) -> impl Future<Output = Result<(), ManndError>>;
-    fn clear_tunnel_rules(&self, table: u8) -> impl Future<Output = Result<(), ManndError>>;
-}
-
 impl NlRouterWrapper {
-    pub const fn new(router: NlRouter) -> Self {
+    pub(crate) const fn new(router: NlRouter) -> Self {
         Self { router }
     }
 
@@ -152,8 +115,8 @@ impl NlRouterWrapper {
     }
 }
 
-impl NetlinkHandle for NlRouterWrapper {
-    async fn start_wireguard_interface(&self, name: &str) -> Result<(), ManndError> {
+impl NlRouterWrapper {
+    pub(crate) async fn start_wireguard_interface(&self, name: &str) -> Result<(), ManndError> {
         let mut linked_attrs = RtBuffer::new();
         linked_attrs.push(
             RtattrBuilder::default()
@@ -192,47 +155,7 @@ impl NetlinkHandle for NlRouterWrapper {
         .await
     }
 
-    async fn check_interface_state(&self, name: &str) -> Result<bool, ManndError> {
-        // TODO: Can you do this without socket?
-        let socket =
-            NlSocketHandle::connect(neli::consts::socket::NlFamily::Route, None, Groups::empty())?;
-
-        let mut buf = RtBuffer::new();
-        buf.push(
-            RtattrBuilder::default()
-                .rta_type(Ifla::Ifname)
-                .rta_payload(name)
-                .build()?,
-        );
-
-        let ifimsg = IfinfomsgBuilder::default()
-            .ifi_family(RtAddrFamily::Unspecified)
-            .ifi_type(Arphrd::None)
-            .ifi_index(0)
-            .ifi_flags(0.into())
-            .ifi_change(0.into())
-            .rtattrs(buf)
-            .build()?;
-
-        let msg = NlmsghdrBuilder::default()
-            .nl_type(Rtm::Getlink)
-            .nl_flags(NlmF::REQUEST)
-            .nl_payload(NlPayload::Payload(ifimsg))
-            .build()?;
-
-        socket.send(&msg).await?;
-
-        if let Ok(msg) = socket.recv::<NlTypeWrapper, Ifinfomsg>().await {
-            for msg in msg.0 {
-                if msg?.get_payload().is_some() {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    async fn delete_interface(&self, name: &str, index: u32) -> Result<(), ManndError> {
+    pub(crate) async fn delete_interface(&self, name: &str, index: u32) -> Result<(), ManndError> {
         let mut attrs = RtBuffer::new();
         attrs.push(
             RtattrBuilder::default()
@@ -252,7 +175,11 @@ impl NetlinkHandle for NlRouterWrapper {
             .await
     }
 
-    async fn set_interface_state(&self, index: u32, go_up: bool) -> Result<(), ManndError> {
+    pub(crate) async fn set_interface_state(
+        &self,
+        index: u32,
+        go_up: bool,
+    ) -> Result<(), ManndError> {
         let mut ifi = IfinfomsgBuilder::default()
             .ifi_family(RtAddrFamily::Unspecified)
             .ifi_type(Arphrd::Netrom)
@@ -267,7 +194,11 @@ impl NetlinkHandle for NlRouterWrapper {
         .await
     }
 
-    async fn set_interface_addr(&self, index: u32, ips: &[(IpAddr, u8)]) -> Result<(), ManndError> {
+    pub(crate) async fn set_interface_addr(
+        &self,
+        index: u32,
+        ips: &[(IpAddr, u8)],
+    ) -> Result<(), ManndError> {
         for &(ip, prefix) in ips {
             let octets = octets(ip);
             let mut attrs = RtBuffer::new();
@@ -309,7 +240,7 @@ impl NetlinkHandle for NlRouterWrapper {
         Ok(())
     }
 
-    async fn set_interface_mtu(&self, index: u32, mtu: u32) -> Result<(), ManndError> {
+    pub(crate) async fn set_interface_mtu(&self, index: u32, mtu: u32) -> Result<(), ManndError> {
         let mut attrs = RtBuffer::new();
 
         attrs.push(
@@ -329,7 +260,7 @@ impl NetlinkHandle for NlRouterWrapper {
             .await
     }
 
-    async fn route_through_tunnel(
+    pub(crate) async fn route_through_tunnel(
         &self,
         index: u32,
         table: u8,
@@ -385,7 +316,7 @@ impl NetlinkHandle for NlRouterWrapper {
         Ok(())
     }
 
-    async fn clear_tunnel_rules(&self, table: u8) -> Result<(), ManndError> {
+    pub(crate) async fn clear_tunnel_rules(&self, table: u8) -> Result<(), ManndError> {
         for family in [RtAddrFamily::Inet, RtAddrFamily::Inet6] {
             // a rule that is already gone is not a failure here
             let _ = self.delete_tunnel_rule(family, table).await;

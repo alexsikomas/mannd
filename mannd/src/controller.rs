@@ -15,7 +15,6 @@ use tokio::sync::RwLock;
 
 use crate::{
     error::ManndError,
-    netlink::NlRouterWrapper,
     store::{NetworkId, NetworkProfile, NetworkSummary, WgMeta, WpaState},
     systemd::systemctl::is_service_active,
     wireguard::network::Wireguard,
@@ -47,7 +46,7 @@ pub enum WirelessAdapter {
 #[derive(Debug)]
 pub struct Controller {
     pub wifi: Option<WirelessAdapter>,
-    wg: Option<Wireguard<NlRouterWrapper>>,
+    wg: Option<Wireguard>,
     connection: Connection,
 }
 

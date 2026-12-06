@@ -12,28 +12,19 @@ pub enum ManndError {
     #[error("Netlink Builder Error: {0}")]
     NeliBuilder(#[from] neli::err::BuilderError),
     #[error("Netlink Router Error: {0}")]
-    NeliRouter(Box<dyn ThreadSafeError>),
-    #[error("Netlink Socket Error: {0}")]
-    NeliSocket(#[from] neli::err::SocketError),
+    NeliRouter(Box<dyn std::error::Error + Send + Sync>),
     #[error("Rt Builder Error: {0}")]
     RtBuilder(#[from] neli::rtnl::RtattrBuilderError),
     #[error("Ifinfomsg error: {0}")]
     Ifinfomsg(#[from] neli::rtnl::IfinfomsgBuilderError),
     #[error("Ifaddr error: {0}")]
     Ifaddrmsgbuilder(#[from] neli::rtnl::IfaddrmsgBuilderError),
-    #[error("nlattrbuilder error: {0}")]
-    Nlmsgbuilder(#[from] neli::genl::NlattrBuilderError),
-    #[error("AttrType Builder Error: {0}")]
-    AttrTypeBuilder(#[from] neli::genl::AttrTypeBuilderError),
     #[error("Rtm Builder Error: {0}")]
     RtmMsgBuilder(#[from] neli::rtnl::RtmsgBuilderError),
     #[error("Fibmsg Builder Error: {0}")]
     FibmsgBuilder(#[from] neli::rtnl::FibmsgBuilderError),
     #[error("Nlmsg Builder Error: {0}")]
     NlmsgBuilder(#[from] neli::nl::NlmsghdrBuilderError),
-    #[error("Genlmsg Builder Error: {0}")]
-    GenlmsgBuilder(#[from] neli::genl::GenlmsghdrBuilderError),
-
     #[error("Network could not be found!")]
     NetworkNotFound,
     #[error("Connection failed: {0}")]
@@ -42,8 +33,6 @@ pub enum ManndError {
     OperationFailed(String),
     #[error("Following text is in an invalid format {0}")]
     InvalidPropertyFormat(String),
-    #[error("Adapter not found: {0}")]
-    AdapterNotFound(String),
     #[error("Device not found: {0}")]
     DeviceNotFound(String),
     #[error("Security type is invalid!")]
@@ -65,11 +54,8 @@ pub enum ManndError {
     // zbus errors
     #[error("Zbus Error: {0}")]
     Zbus(#[from] zbus::Error),
-    #[error("Freedesktop Error from Zbus: {0}")]
+    #[error("Zbus Freedesktop Error: {0}")]
     ZbusFreedesktop(#[from] zbus::fdo::Error),
-
-    #[error("Error while building wpa policy override struct: {0}")]
-    WpaNetworkPolicyOverrideBuilder(#[from] crate::store::WpaNetworkPolicyOverrideBuilderError),
     #[error("Invalid password length")]
     PasswordLength,
     #[error("Connection timeout")]
@@ -99,17 +85,10 @@ pub enum ManndError {
     NotRoot,
     #[error("mannd daemon already running")]
     AlreadyRunning,
-    #[error("Cannot write to socket")]
-    SocketWrite,
-
     #[error("Cannot parse to int")]
     ParseInt(#[from] std::num::ParseIntError),
-    #[error("Serde issue deserialising: {0}")]
-    SerdeDe(#[from] serde::de::value::Error),
     #[error("Issue with int conversion")]
     TryFromIntErr(#[from] std::num::TryFromIntError),
-    #[error("Time error")]
-    SystemTime(#[from] std::time::SystemTimeError),
 
     #[error("wpa_supplicant has no interfaces")]
     WpaNoInterfaces,
@@ -118,8 +97,6 @@ pub enum ManndError {
 
     #[error("Malformed keybind")]
     InputKey,
-    #[error("Home has already been initialised")]
-    HomeInitialised,
     #[error("UID without a home")]
     UidHome,
 }
@@ -133,11 +110,3 @@ where
         Self::NeliRouter(Box::new(err))
     }
 }
-
-pub trait NeliError {
-    fn to_wifi_error(&self, msg: &str) -> ManndError;
-}
-
-pub trait ThreadSafeError: std::error::Error + Send + Sync + 'static {}
-
-impl<T> ThreadSafeError for T where T: std::error::Error + Send + Sync + 'static {}

@@ -4,10 +4,7 @@
 //! route the allowed ips through it
 
 use crate::{
-    error::ManndError,
-    netlink::{NetlinkHandle, NlRouterWrapper},
-    utils::get_index,
-    wireguard::wg_ini::WgConfig,
+    error::ManndError, netlink::NlRouterWrapper, utils::get_index, wireguard::wg_ini::WgConfig,
 };
 use neli::{consts::socket::NlFamily, router::asynchronous::NlRouter, utils::Groups};
 use std::{collections::HashMap, fmt::Debug, path::Path, process::Command};
@@ -20,12 +17,12 @@ pub const INTERFACE: &str = "wg-mannd";
 /// Outside of the kernel's own tables (252-255) and wg-quick's 51820.
 const TABLE: u8 = 200;
 
-pub struct Wireguard<H: NetlinkHandle> {
-    pub handle: H,
-    pub index: u32,
+pub(crate) struct Wireguard {
+    handle: NlRouterWrapper,
+    index: u32,
 }
 
-impl Wireguard<NlRouterWrapper> {
+impl Wireguard {
     pub async fn new() -> Result<Self, ManndError> {
         let (router, _receiver) = NlRouter::connect(NlFamily::Route, None, Groups::empty()).await?;
         let mut wg = Self {
@@ -41,7 +38,7 @@ impl Wireguard<NlRouterWrapper> {
         // we know of, and there is nothing to delete if it doesn't exist
         let _ = self.handle.delete_interface(INTERFACE, 0).await;
         self.handle.start_wireguard_interface(INTERFACE).await?;
-        self.index = get_index(INTERFACE).await?;
+        self.index = get_index(INTERFACE)?;
         self.handle.set_interface_state(self.index, false).await?;
         Ok(())
     }
@@ -117,8 +114,10 @@ impl Wireguard<NlRouterWrapper> {
     }
 }
 
-impl Debug for Wireguard<NlRouterWrapper> {
-    fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Result::Ok(())
+impl Debug for Wireguard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wireguard")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
     }
 }
