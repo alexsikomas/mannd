@@ -1,6 +1,6 @@
 use crate::{
     controller::WifiDaemonType,
-    store::{NetworkId, NetworkProfile, NetworkSummary, WgMeta},
+    store::{NetworkId, NetworkProfile, NetworkSummary},
     wireless::wpa_supplicant::WpaInterface,
 };
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ pub enum WifiAction {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum WireguardAction {
-    Toggle,
+    Disconnect,
     GetInfo,
     Connect(PathBuf),
 }
@@ -54,7 +54,6 @@ pub enum NetworkState {
     // wireguard
     SetWireguardInfo {
         names: Vec<String>,
-        meta: Vec<WgMeta>,
         active: bool,
     },
 

@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use mannd::{
     state::messages::{NetworkAction, WireguardAction},
-    store::WG_DIR,
+    wireguard::WG_DIR,
 };
 
 use crate::{
@@ -66,14 +66,16 @@ impl Component for VpnState {
             match key {
                 KeyAction::Enter => match selected {
                     VpnSelection::Toggle => {
-                        return StateResult::Command(StateCommand::NetworkAction(
-                            NetworkAction::Wireguard(WireguardAction::Toggle),
-                        ));
+                        if ctx.net_ctx.wg_ctx.active {
+                            return StateResult::Command(StateCommand::NetworkAction(
+                                NetworkAction::Wireguard(WireguardAction::Disconnect),
+                            ));
+                        }
                     }
                     VpnSelection::Files => {
                         let mut wg_path = PathBuf::from(WG_DIR);
-                        if let Some(data) = ctx.net_ctx.wg_ctx.get_index(self.file_cursor.index) {
-                            wg_path.push(data.0);
+                        if let Some(name) = ctx.net_ctx.wg_ctx.names.get(self.file_cursor.index) {
+                            wg_path.push(name);
                             return StateResult::Command(StateCommand::NetworkAction(
                                 NetworkAction::Wireguard(WireguardAction::Connect(wg_path)),
                             ));
@@ -95,7 +97,7 @@ impl Component for VpnState {
                 KeyAction::Right => match selected {
                     VpnSelection::Files => {
                         self.file_cursor
-                            .forward_clamped(1, ctx.net_ctx.wg_ctx.len());
+                            .forward_clamped(1, ctx.net_ctx.wg_ctx.names.len());
                     }
                     VpnSelection::Filter => {
                         self.selection.selected_index = 0;
@@ -107,7 +109,7 @@ impl Component for VpnState {
                 KeyAction::Down => {
                     if selected == &VpnSelection::Files {
                         self.file_cursor
-                            .forward_clamped(ctx.vpn_cols, ctx.net_ctx.wg_ctx.len());
+                            .forward_clamped(ctx.vpn_cols, ctx.net_ctx.wg_ctx.names.len());
                     } else {
                         self.selection.set(VpnSelection::Files);
                     }

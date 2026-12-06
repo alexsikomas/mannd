@@ -1,5 +1,3 @@
-use std::cmp::min;
-
 use postcard::{from_bytes_cobs, to_stdvec_cobs};
 use ratatui::{DefaultTerminal, layout::Rect};
 use tokio_util::{
@@ -20,7 +18,7 @@ use mannd::{
     state::messages::{
         Capability, Failure, NetworkAction, NetworkState, Process, Started, Success,
     },
-    store::{NetworkSummary, WgMeta},
+    store::NetworkSummary,
     wireless::{common::NetworkFlags, wpa_supplicant::WpaInterface},
 };
 use tokio::{
@@ -157,14 +155,8 @@ async fn handle_state_update(
                 wifi_state.refresh_available_actions(&state.net_ctx.networks);
             }
         }
-        NetworkState::SetWireguardInfo {
-            names,
-            meta,
-            active,
-        } => {
-            state.net_ctx.wg_ctx.names = names;
-            state.net_ctx.wg_ctx.meta = meta;
-            state.net_ctx.wg_ctx.active = active;
+        NetworkState::SetWireguardInfo { names, active } => {
+            state.net_ctx.wg_ctx = WireguardContext { names, active };
         }
         NetworkState::SetWpaInterfaces(ifaces) => {
             state.net_ctx.wpa_interfaces = Some(ifaces);
@@ -319,21 +311,7 @@ pub struct NetworkContext {
 #[derive(Default)]
 pub struct WireguardContext {
     pub names: Vec<String>,
-    pub meta: Vec<WgMeta>,
     pub active: bool,
-}
-
-impl WireguardContext {
-    pub fn len(&self) -> usize {
-        min(self.names.len(), self.meta.len())
-    }
-
-    pub fn get_index(&self, index: usize) -> Option<(&str, &WgMeta)> {
-        self.names
-            .get(index)
-            .zip(self.meta.get(index))
-            .map(|(name, meta)| (name.as_str(), meta))
-    }
 }
 
 #[cfg(test)]

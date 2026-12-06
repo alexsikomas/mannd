@@ -1,4 +1,4 @@
-//! Order in which wireguard is enabled:
+//! Order in which `WireGuard` is enabled:
 //! Create wg virt interface -> assign vpn ip ->
 //! link iface to conf file -> bring iface up ->
 //! route the allowed ips through it
@@ -6,15 +6,14 @@
 use crate::{
     error::ManndError, netlink::NlRouterWrapper, utils::get_index, wireguard::wg_ini::WgConfig,
 };
-use neli::{consts::socket::NlFamily, router::asynchronous::NlRouter, utils::Groups};
-use std::{collections::HashMap, fmt::Debug, path::Path, process::Command};
+use std::{fmt::Debug, path::Path, process::Command};
 use tempfile::NamedTempFile;
 use tracing::instrument;
 
 pub const INTERFACE: &str = "wg-mannd";
 
-/// Routing table of the tunnel, which doubles as the fwmark of its packets.
-/// Outside of the kernel's own tables (252-255) and wg-quick's 51820.
+// Routing table of the tunnel, which doubles as the fwmark of its packets.
+// Outside of the kernel's own tables (252-255) and wg-quick's 51820.
 const TABLE: u8 = 200;
 
 pub(crate) struct Wireguard {
@@ -24,18 +23,18 @@ pub(crate) struct Wireguard {
 
 impl Wireguard {
     pub async fn new() -> Result<Self, ManndError> {
-        let (router, _receiver) = NlRouter::connect(NlFamily::Route, None, Groups::empty()).await?;
-        let mut wg = Self {
-            handle: NlRouterWrapper::new(router),
+        Ok(Self {
+            handle: NlRouterWrapper::connect().await?,
             index: 0,
-        };
-        wg.recreate().await?;
-        Ok(wg)
+        })
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.index != 0
     }
 
     async fn recreate(&mut self) -> Result<(), ManndError> {
-        // by name, as an interface left behind by a previous run has no index
-        // we know of, and there is nothing to delete if it doesn't exist
+        // Delete by name so a stale interface from an earlier run is cleared too.
         let _ = self.handle.delete_interface(INTERFACE, 0).await;
         self.handle.start_wireguard_interface(INTERFACE).await?;
         self.index = get_index(INTERFACE)?;
@@ -50,6 +49,10 @@ impl Wireguard {
         let allowed_ips = conf.allowed_ips()?;
         let mtu = conf.mtu()?;
 
+        // Validate and stage the pruned config before touching kernel state.
+        let mut pruned = NamedTempFile::new()?;
+        conf.write_setconf(&mut pruned, TABLE)?;
+
         self.recreate().await?;
 
         self.handle.set_interface_addr(self.index, &addrs).await?;
@@ -57,8 +60,6 @@ impl Wireguard {
             self.handle.set_interface_mtu(self.index, mtu).await?;
         }
 
-        // holds the private key, removed again once it goes out of scope
-        let pruned = Self::prune_conf(&conf)?;
         let output = Command::new("wg")
             .args(["setconf", INTERFACE])
             .arg(pruned.path())
@@ -77,40 +78,12 @@ impl Wireguard {
         Ok(())
     }
 
-    pub async fn disconnect(&self) -> Result<(), ManndError> {
-        // before the interface, so that a failure can't leave a rule without
-        // a tunnel to send the traffic to
+    pub async fn disconnect(&mut self) -> Result<(), ManndError> {
+        // Clear rules before the interface so failure cannot leave blackhole rules.
         self.handle.clear_tunnel_rules(TABLE).await?;
         self.handle.delete_interface(INTERFACE, self.index).await?;
+        self.index = 0;
         Ok(())
-    }
-
-    /// `wg` util can't understand full .conf file so needs pruning. The mark
-    /// has to be set for the routing rule to let the encrypted packets out
-    /// instead of feeding them back into the tunnel.
-    fn prune_conf(conf: &WgConfig) -> Result<NamedTempFile, ManndError> {
-        let mut filter: HashMap<String, Vec<String>> = HashMap::new();
-        filter.insert(
-            "Interface".into(),
-            vec!["PrivateKey".into(), "ListenPort".into()],
-        );
-        filter.insert(
-            "Peer".into(),
-            vec!["PublicKey".into(), "Endpoint".into(), "AllowedIPs".into()],
-        );
-
-        // everything else is optional, other than this
-        conf.get("Interface", "PrivateKey")?;
-        let mut pruned = conf.get_partial(&filter)?;
-        pruned
-            .sections
-            .entry("Interface".into())
-            .or_default()
-            .insert("FwMark".into(), TABLE.to_string());
-
-        let mut pruned_file = NamedTempFile::new()?;
-        pruned.write_to(&mut pruned_file)?;
-        Ok(pruned_file)
     }
 }
 

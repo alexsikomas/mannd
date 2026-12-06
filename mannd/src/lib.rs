@@ -19,7 +19,7 @@
 //!  | Name              | Type           | Location                                                                 |
 //!  |-------------------|--------------- |--------------------------------------------------------------------------|
 //!  | Unix Socket       | Hardcoded      | [`UNIX_SOCK_PATH`]                                                       |
-//!  | WG Files          | Hardcoded (\*) | [`WG_DIR`](crate::store::WG_DIR)                                         |
+//!  | WG Files          | Hardcoded (\*) | [`WG_DIR`](crate::wireguard::WG_DIR)                                     |
 //!  | App Config        | Dynamic        | `$HOME/.config/mannd/settings.conf`                                      |
 //!  | App State & Logs  | Configurable   | `storage.path` beneath the user's home, by default `$HOME/.local/state/mannd` |
 //!

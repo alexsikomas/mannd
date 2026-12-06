@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     error::ManndError,
-    store::{NetworkId, NetworkProfile, NetworkSummary, WgMeta, WpaState},
+    store::{NetworkId, NetworkProfile, NetworkSummary, WpaState},
     systemd::systemctl::is_service_active,
     wireguard::network::Wireguard,
     wireless::{
@@ -125,28 +125,9 @@ impl Controller {
     }
 
     #[instrument(err, skip(self))]
-    /// Starts the wireguard netlink interface, sets the status
-    /// down to not ruin internet connectivity
-    pub async fn start_wireguard(&mut self) -> Result<(), ManndError> {
-        let wg = Wireguard::new().await?;
-        self.wg = Some(wg);
-        Ok(())
-    }
-
-    #[instrument(err, skip(self))]
-    /// Updates the wireguad files in the state database
-    pub fn update_wireguard_state(&self) -> Result<(Vec<String>, Vec<WgMeta>), ManndError> {
-        with_state(|state| state.db.write_wg_files()).transpose()?;
-        with_state(|state| state.db.ordered_wg_files()).ok_or(ManndError::OperationFailed(
-            "Failed to get ordered WireGuard files".into(),
-        ))?
-    }
-
-    #[instrument(err, skip(self))]
-    /// Connects a configuration, starting the interface if it isn't running
     pub async fn connect_wireguard_conf(&mut self, file: &Path) -> Result<(), ManndError> {
         if self.wg.is_none() {
-            self.start_wireguard().await?;
+            self.wg = Some(Wireguard::new().await?);
         }
 
         match &mut self.wg {
@@ -221,14 +202,10 @@ impl Controller {
     }
 
     #[instrument(err, skip(self))]
-    pub async fn remove_wireguard_iface(&mut self) -> Result<(), ManndError> {
+    pub async fn disconnect_wireguard(&mut self) -> Result<(), ManndError> {
         match &mut self.wg {
-            Some(wg) => {
-                wg.disconnect().await?;
-                self.wg = None;
-                Ok(())
-            }
-            None => Err(ManndError::WgAccess),
+            Some(wg) if wg.is_active() => wg.disconnect().await,
+            _ => Ok(()),
         }
     }
 
@@ -264,8 +241,8 @@ impl Controller {
         }
     }
 
-    pub const fn is_wireguard_connected(&self) -> bool {
-        self.wg.is_some()
+    pub fn is_wireguard_connected(&self) -> bool {
+        self.wg.as_ref().is_some_and(Wireguard::is_active)
     }
 }
 

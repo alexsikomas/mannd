@@ -122,18 +122,10 @@ impl UiContext {
             }
             View::Vpn(vpn_state) => {
                 let vpn_areas = VpnMenu::build_layout_no_render(inner_area);
-
-                let wg_meta = if net_ctx.wg_ctx.active {
-                    Some(net_ctx.wg_ctx.meta.as_slice())
-                } else {
-                    None
-                };
-
                 let vpn_menu = VpnMenu::new(
                     vpn_state,
                     &net_ctx.wg_ctx.names,
-                    wg_meta,
-                    ctx.net_ctx.wg_ctx.active,
+                    net_ctx.wg_ctx.active,
                     vpn_areas,
                 );
                 frame.render_widget(vpn_menu, inner_area);

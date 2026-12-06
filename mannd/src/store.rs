@@ -2,29 +2,16 @@
 //!
 //! State persistence for mannd.
 //!
-//! ## Tables
-//! The store currently has the following tables:
-//! [`APPLICATION_TABLE`], [`WG_TABLE`], [`WPA_TABLE`]
-//!
-//! [`APPLICATION_TABLE`] is used for storing the application's
-//! last state, ensures continity between sessions.
-//!
-//! [`WG_TABLE`] stores metadata for wireguard configuration files.
-//! It caches data found in [`WG_DIR`], i.e. files ending in .conf
-//! and their attributes.
-//!
-//! It also contains a country code, this is still under-development.
-//! See [wireguard](crate::wireguard) for more.
+//! The store persists application and wireless daemon state across sessions.
 
 use derive_builder::Builder;
 use postcard::{from_bytes, to_allocvec};
 use redb::{
-    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, TableDefinition, TableError, backends::FileBackend,
+    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, TableDefinition, TableError,
+    backends::FileBackend,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     fmt, fs,
     io::{self, ErrorKind},
 };
@@ -131,12 +118,8 @@ fn is_incompatible_store_error(err: &ManndError) -> bool {
 
 const APPLICATION_TABLE: TableDefinition<String, &[u8]> = TableDefinition::new("app_state_table");
 
-/// All state here is taken from the last
-/// time the app was run
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ApplicationState {
-    pub wg_running: bool,
-    /// Networks that have been connected to
     #[serde(default)]
     pub saved_networks: Vec<NetworkProfile>,
 }
@@ -214,138 +197,6 @@ impl ManndStore {
         }
         write.commit()?;
         Ok(())
-    }
-}
-
-const WG_TABLE: TableDefinition<String, &[u8]> = TableDefinition::new("wg_table");
-pub const WG_DIR: &str = "/etc/wireguard/";
-
-// since last_used is the first item derive eq to compare by time
-#[derive(Debug, Eq, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct WgMeta {
-    // unix timestamp if 0 not used
-    pub last_used: u64,
-    // ISO 3166-1 alpha-2
-    pub country: [u8; 2],
-}
-
-/// Wiregard store
-impl ManndStore {
-    /// Searches `WG_DIR` for .conf file, returning a hashmap of the filename
-    /// and metadata information in the form of `WgMeta`, country field is
-    /// uninitialised
-    #[instrument(err, skip(self))]
-    pub fn write_wg_files(&self) -> Result<(), ManndError> {
-        let mut files: HashMap<String, WgMeta> = HashMap::default();
-        let dir = match fs::read_dir(WG_DIR) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(ManndError::IoError(e)),
-        };
-
-        for entry in dir {
-            let entry = entry?;
-            if entry.path().extension().is_some_and(|ext| ext == "conf") {
-                let meta = fs::metadata(entry.path())?;
-                if !meta.is_file() {
-                    continue;
-                }
-                let filename = entry.file_name().into_string().map_err(|_| {
-                    ManndError::OperationFailed(
-                        "OsString couldn't be converted to string".to_string(),
-                    )
-                })?;
-
-                files.insert(
-                    filename,
-                    WgMeta {
-                        last_used: 0,
-                        country: [0, 0],
-                    },
-                );
-            }
-        }
-
-        let db_data = match self.get_wg_data() {
-            Ok(Some(data)) => Some(data),
-            Ok(None) => None,
-            Err(e) => {
-                return Err(e);
-            }
-        };
-
-        let write = self.database.begin_write()?;
-        {
-            let mut table = write.open_table(WG_TABLE)?;
-            for file in files.keys() {
-                let data = files.get(file).unwrap();
-                let name = file.clone();
-
-                // check against db data to not overwrite
-                // stored country flags
-                if let Some(found_data) = &db_data {
-                    if let Some(stored_data) = found_data.get(&name) {
-                        let meta = WgMeta {
-                            country: stored_data.country,
-                            ..*data
-                        };
-                        let meta_bytes = to_allocvec(&meta)?;
-                        table.insert(file.clone(), meta_bytes.as_slice())?;
-                    } else {
-                        let meta_bytes = to_allocvec(&data)?;
-                        table.insert(file.clone(), meta_bytes.as_slice())?;
-                    }
-                } else {
-                    let meta_bytes = to_allocvec(&data)?;
-                    table.insert(file.clone(), meta_bytes.as_slice())?;
-                }
-            }
-        }
-        write.commit()?;
-        Ok(())
-    }
-
-    #[instrument(err, skip(self))]
-    fn get_wg_data(&self) -> Result<Option<HashMap<String, WgMeta>>, ManndError> {
-        let read = self.database.begin_read()?;
-
-        let Some(table) = read.open_table_opt(WG_TABLE)? else {
-            return Ok(None);
-        };
-
-        let mut data: HashMap<String, WgMeta> =
-            HashMap::with_capacity(usize::try_from(table.len()?)?);
-
-        for item in table.iter()? {
-            let (k, v) = item?;
-            data.insert(k.value(), from_bytes(v.value())?);
-        }
-        Ok(Some(data))
-    }
-
-    #[instrument(err, skip(self))]
-    pub fn ordered_wg_files(&self) -> Result<(Vec<String>, Vec<WgMeta>), ManndError> {
-        let mut names: Vec<String> = vec![];
-        let mut meta: Vec<WgMeta> = vec![];
-
-        let read = self.database.begin_read()?;
-        let table = match read.open_table(WG_TABLE) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok((vec![], vec![])),
-            Err(e) => return Err(ManndError::RedbTable(e)),
-        };
-
-        for item in table.iter()? {
-            let (k, v) = item?;
-            names.push(k.value());
-            meta.push(from_bytes(v.value())?);
-        }
-
-        // sort by filename then use time
-        let mut zipped: Vec<_> = names.into_iter().zip(meta).collect();
-        zipped.sort_by(|(n1, m1), (n2, m2)| n1.cmp(n2).then(m2.cmp(m1)));
-
-        Ok(zipped.into_iter().unzip())
     }
 }
 
@@ -607,7 +458,7 @@ mod tests {
         let write = database.begin_write().unwrap();
         {
             let mut table = write.open_table(APPLICATION_TABLE).unwrap();
-            // 0xff is not a bool, which is the first field of the state
+            // 0xff 0xff is an unterminated varint for saved_networks length
             table
                 .insert(APP_STATE_KEY.to_string(), [0xff_u8, 0xff].as_slice())
                 .unwrap();
@@ -616,7 +467,6 @@ mod tests {
 
         let state = ManndStore::init_from_db(database).get_app_state().unwrap();
 
-        assert!(!state.wg_running);
         assert!(state.saved_networks.is_empty());
     }
 
@@ -630,7 +480,6 @@ mod tests {
             NetworkOptions::default(),
         );
         let app_state = ApplicationState {
-            wg_running: true,
             saved_networks: vec![profile.clone()],
         };
         let wpa_state = WpaState {
@@ -641,7 +490,6 @@ mod tests {
         store.write_wpa_state(&wpa_state).unwrap();
 
         let loaded_app = store.get_app_state().unwrap();
-        assert!(loaded_app.wg_running);
         assert_eq!(loaded_app.saved_networks.len(), 1);
         assert_eq!(loaded_app.saved_networks[0].id, profile.id);
         assert_eq!(loaded_app.saved_networks[0].options, profile.options);
@@ -673,7 +521,6 @@ mod tests {
         let store = ManndStore::init_from_db(Database::create(file.path()).unwrap());
 
         let app_state = store.get_app_state().unwrap();
-        assert!(!app_state.wg_running);
         assert!(app_state.saved_networks.is_empty());
         assert!(
             store
@@ -726,7 +573,6 @@ mod tests {
         );
 
         let app_state = store.get_app_state().unwrap();
-        assert!(!app_state.wg_running);
         assert!(app_state.saved_networks.is_empty());
     }
 

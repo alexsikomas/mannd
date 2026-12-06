@@ -1,4 +1,3 @@
-use mannd::store::WgMeta;
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Flex, Layout, Rect},
@@ -21,23 +20,15 @@ const ROW_H: u16 = 6;
 pub struct VpnMenu<'a> {
     state: &'a VpnState,
     names: &'a [String],
-    meta: Option<&'a [WgMeta]>,
     wg_on: bool,
     areas: VpnAreas,
 }
 
 impl<'a> VpnMenu<'a> {
-    pub fn new(
-        state: &'a VpnState,
-        names: &'a [String],
-        meta: Option<&'a [WgMeta]>,
-        wg_on: bool,
-        areas: VpnAreas,
-    ) -> Self {
+    pub fn new(state: &'a VpnState, names: &'a [String], wg_on: bool, areas: VpnAreas) -> Self {
         Self {
             state,
             names,
-            meta,
             wg_on,
             areas,
         }
@@ -53,63 +44,48 @@ impl Widget for VpnMenu<'_> {
         self.render_main_block(self.areas.outer, buf, theme);
         self.render_option_menu(self.areas.select, buf, theme);
 
-        if let Some(meta) = self.meta {
-            let item_count = match self.names.len().cmp(&meta.len()) {
-                std::cmp::Ordering::Equal => self.names.len(),
-                std::cmp::Ordering::Less => {
-                    tracing::warn!("Wireguard names & meta are not the same length");
-                    self.names.len()
-                }
-                std::cmp::Ordering::Greater => {
-                    tracing::warn!("Wireguard names & meta are not the same length");
-                    meta.len()
-                }
-            };
-            if item_count == 0 {
-                return;
+        if self.names.is_empty() {
+            return;
+        }
+
+        // rows displayable
+        let rows = (self.areas.vpn.height / ROW_H) as usize;
+        if rows == 0 {
+            tracing::error!("Not enough room to display a single row...");
+            return;
+        }
+
+        let cols = self.areas.cols;
+        if cols == 0 {
+            tracing::error!("Not enough room to display a single column...");
+            return;
+        }
+
+        let items_per_page = rows * cols;
+        let selected_item = self.state.file_cursor.index;
+        let current_page = selected_item / items_per_page;
+
+        let mut item_areas: Vec<Rect> = vec![];
+        let rows_layout = Layout::vertical(vec![Constraint::Percentage(97 / (rows as u16)); rows])
+            .split(self.areas.vpn);
+
+        for row in rows_layout.iter() {
+            let cols = Layout::horizontal(vec![Constraint::Percentage(100 / (cols as u16)); cols])
+                .flex(Flex::Center)
+                .split(*row);
+
+            item_areas.append(&mut cols.to_vec());
+        }
+
+        for (mut i, area) in item_areas.iter().enumerate() {
+            i += items_per_page * current_page;
+            if i >= self.names.len() {
+                break;
             }
 
-            // rows displayable
-            let rows = (self.areas.vpn.height / ROW_H) as usize;
-            if rows == 0 {
-                tracing::error!("Not enough room to display a single row...");
-                return;
-            }
-
-            let cols = self.areas.cols;
-            if cols == 0 {
-                tracing::error!("Not enough room to display a single column...");
-                return;
-            }
-
-            let items_per_page = rows * cols;
-            let selected_item = self.state.file_cursor.index;
-            let current_page = selected_item / items_per_page;
-
-            let mut item_areas: Vec<Rect> = vec![];
-            let rows_layout =
-                Layout::vertical(vec![Constraint::Percentage(97 / (rows as u16)); rows])
-                    .split(self.areas.vpn);
-
-            for row in rows_layout.iter() {
-                let cols =
-                    Layout::horizontal(vec![Constraint::Percentage(100 / (cols as u16)); cols])
-                        .flex(Flex::Center)
-                        .split(*row);
-
-                item_areas.append(&mut cols.to_vec());
-            }
-
-            for (mut i, area) in item_areas.iter().enumerate() {
-                i += items_per_page * current_page;
-                if i >= item_count {
-                    break;
-                }
-
-                let is_selected = selected_item == i
-                    && self.state.selection.selected() == Some(&VpnSelection::Files);
-                self.render_wg_item(meta, *area, buf, is_selected, i, theme);
-            }
+            let is_selected =
+                selected_item == i && self.state.selection.selected() == Some(&VpnSelection::Files);
+            self.render_wg_item(*area, buf, is_selected, i, theme);
         }
     }
 }
@@ -148,26 +124,14 @@ impl VpnMenu<'_> {
 
         opt_block.render(options_layout[0], buf);
 
-        // TODO: find better way to do this
-        let layouts = if self.wg_on {
-            vec![
-                Constraint::Min(0),
-                Constraint::Length(10),
-                Constraint::Length(4),
-                Constraint::Length(13),
-                Constraint::Length(6),
-                Constraint::Min(0),
-            ]
-        } else {
-            vec![
-                Constraint::Min(0),
-                Constraint::Length(5),
-                Constraint::Length(4),
-                Constraint::Length(13),
-                Constraint::Length(6),
-                Constraint::Min(0),
-            ]
-        };
+        let layouts = vec![
+            Constraint::Min(0),
+            Constraint::Length(10),
+            Constraint::Length(4),
+            Constraint::Length(13),
+            Constraint::Length(6),
+            Constraint::Min(0),
+        ];
 
         let btn_areas = Layout::horizontal(layouts)
             .flex(Flex::Center)
@@ -176,20 +140,17 @@ impl VpnMenu<'_> {
 
         let mut btn_styles = [theme.muted.color(); 4];
 
-        // order disconnect/start -> scan -> countries -> filter
+        // order disconnect -> scan -> countries -> filter
         if self.state.selection.selected() != Some(&VpnSelection::Files) {
             btn_styles[self.state.selection.selected_index] = theme.info.color();
         }
-
-        if self.wg_on {
-            Line::from("Disconnect")
-                .style(btn_styles[0])
-                .render(btn_areas[1], buf);
-        } else {
-            Line::from("Start")
-                .style(btn_styles[0])
-                .render(btn_areas[1], buf);
+        if !self.wg_on {
+            btn_styles[0] = theme.muted.color();
         }
+
+        Line::from("Disconnect")
+            .style(btn_styles[0])
+            .render(btn_areas[1], buf);
         Line::from("Scan")
             .style(btn_styles[1])
             .render(btn_areas[2], buf);
@@ -215,7 +176,6 @@ impl VpnMenu<'_> {
 
     fn render_wg_item(
         &self,
-        meta: &[WgMeta],
         area: Rect,
         buf: &mut Buffer,
         is_selected: bool,
@@ -224,29 +184,13 @@ impl VpnMenu<'_> {
     ) {
         let (border_style, text_style) = selection_style(theme, is_selected);
         if let Some(name) = self.names.get(i) {
-            let block = Block::new()
+            Block::new()
                 .borders(Borders::ALL)
                 .border_style(border_style)
                 .border_type(ratatui::widgets::BorderType::Rounded)
                 .style(text_style)
-                .title_top(Line::from(format!(" {name} ")).left_aligned());
-
-            let meta = &meta[i];
-            // let mod_area = block.inner(area);
-
-            if meta.country == [0, 0] {
-                block.render(area, buf);
-            } else {
-                let block = block.title_bottom(
-                    Line::from(format!(
-                        " [{}{}] ",
-                        char::from(meta.country[0]),
-                        char::from(meta.country[1])
-                    ))
-                    .right_aligned(),
-                );
-                block.render(area, buf);
-            }
+                .title_top(Line::from(format!(" {name} ")).left_aligned())
+                .render(area, buf);
         }
     }
 }

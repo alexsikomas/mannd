@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::{path::Path, process::Command};
 
 use tracing::{info, instrument};
 use zbus::Message;
@@ -13,7 +13,7 @@ use crate::{
         },
         signals::SignalManager,
     },
-    with_state,
+    wireguard::{WG_DIR, wg_ini::list_wg_profiles},
 };
 
 /// Lives for as long as the daemon does, whichever client is connected
@@ -27,10 +27,6 @@ impl NetworkActor {
     #[instrument(err)]
     pub async fn new() -> Result<Self, ManndError> {
         let mut controller = Controller::new().await?;
-        if with_state(|state| state.app.wg_running).unwrap_or(false) {
-            let _ = controller.start_wireguard().await;
-        }
-
         controller.connect_wifi_adapter().await;
         Ok(Self {
             controller,
@@ -188,45 +184,28 @@ impl NetworkActor {
         Ok(())
     }
 
-    /// Gets wireguard info no matter the `WireguardAction` to simplify logic and remove
-    /// repititions
     #[instrument(skip_all)]
     async fn handle_wireguard_action(
         &mut self,
         action: &WireguardAction,
         state_send: &mut Vec<NetworkState>,
     ) -> Result<(), ManndError> {
-        match action {
-            WireguardAction::GetInfo => {
-                // the exact GetInfo procedure is done at the end
-            }
-            WireguardAction::Connect(file) => {
-                match self.controller.connect_wireguard_conf(file).await {
-                    Ok(_res) => {
-                        info!("[Wireguard]: Successfully connection to a configuration.");
-                    }
-                    Err(e) => {
-                        tracing::error!(file = %file.display(), "[Wireguard]: Connection failed {e}");
-                        return Err(e);
-                    }
-                }
-            }
-            WireguardAction::Toggle => {
-                if self.controller.is_wireguard_connected() {
-                    if matches!(self.controller.remove_wireguard_iface().await, Ok(())) {}
-                } else if matches!(self.controller.start_wireguard().await, Ok(())) {
-                }
-            }
+        let op = match action {
+            WireguardAction::GetInfo => Ok(()),
+            WireguardAction::Connect(file) => self.controller.connect_wireguard_conf(file).await,
+            WireguardAction::Disconnect => self.controller.disconnect_wireguard().await,
+        };
+        if let Err(e) = op {
+            tracing::error!(?action, "[Wireguard]: Action failed: {e}");
+            state_send.push(NetworkState::Failed(Failure::new(
+                Process::Generic,
+                e.to_string(),
+            )));
         }
 
-        if let Ok((names, meta)) = self.controller.update_wireguard_state() {
-            let active = self.controller.is_wireguard_connected();
-            state_send.push(NetworkState::SetWireguardInfo {
-                names,
-                meta,
-                active,
-            });
-        }
+        let names = list_wg_profiles(Path::new(WG_DIR))?;
+        let active = self.controller.is_wireguard_connected();
+        state_send.push(NetworkState::SetWireguardInfo { names, active });
 
         Ok(())
     }

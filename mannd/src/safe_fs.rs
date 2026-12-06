@@ -239,6 +239,19 @@ impl SafeDir {
         Ok(file)
     }
 
+    pub(crate) fn list_regular_files(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", self.file.as_raw_fd()))? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     pub(crate) fn rename_file(&self, from: &str, to: &str) -> io::Result<()> {
         let from = component_name(std::ffi::OsStr::new(from))?;
         let to = component_name(std::ffi::OsStr::new(to))?;
