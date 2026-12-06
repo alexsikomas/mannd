@@ -1,19 +1,55 @@
-//! Wireguard INI parser
-//!
-//! Custom INI parser as we only need a minimal amount of features.
+//! `WireGuard` INI parser and profile listing.
 
 use std::{
-    collections::HashMap,
     ffi::OsStr,
     io::{self, Write},
     net::IpAddr,
     path::{Component, Path},
 };
 
-use crate::{error::ManndError, safe_fs::SafeDir, store::WG_DIR, utils::str_to_ip};
+use crate::{error::ManndError, safe_fs::SafeDir, utils::str_to_ip, wireguard::WG_DIR};
 
+#[derive(Default, PartialEq, Eq)]
+pub struct WgInterface {
+    pub private_key: Option<String>,
+    pub listen_port: Option<String>,
+    pub addresses: Vec<String>,
+    pub mtu: Option<String>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+pub struct WgPeer {
+    pub public_key: Option<String>,
+    pub preshared_key: Option<String>,
+    pub endpoint: Option<String>,
+    pub allowed_ips: Vec<String>,
+    pub persistent_keepalive: Option<String>,
+}
+
+#[derive(Default, PartialEq, Eq)]
 pub struct WgConfig {
-    pub sections: HashMap<String, HashMap<String, String>>,
+    pub interface: WgInterface,
+    pub peers: Vec<WgPeer>,
+}
+
+pub fn list_wg_profiles(dir: &Path) -> Result<Vec<String>, ManndError> {
+    let safe_dir = match SafeDir::open_system_dir(dir) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+
+    Ok(list_conf_files(&safe_dir)?)
+}
+
+fn list_conf_files(safe_dir: &SafeDir) -> io::Result<Vec<String>> {
+    let mut names: Vec<String> = safe_dir
+        .list_regular_files()?
+        .into_iter()
+        .filter(|name| is_conf_filename(name))
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 impl WgConfig {
@@ -23,95 +59,155 @@ impl WgConfig {
         let directory = SafeDir::open_system_dir(Path::new(WG_DIR))?;
         let contents = directory
             .read_root_file_to_string(filename, MAX_CONFIG_SIZE)
-            .map_err(|_| ManndError::FileNotFound(path.display().to_string()))?;
+            .map_err(|e| ManndError::OperationFailed(format!("{}: {e}", path.display())))?;
         Ok(Self::parse_str(&contents))
     }
 
-    #[must_use]
     pub fn parse_str(conf: &str) -> Self {
-        let mut sections: HashMap<String, HashMap<String, String>> = HashMap::new();
-        let mut current = String::new();
+        enum Section {
+            None,
+            Interface,
+            Peer,
+            Other,
+        }
+
+        let mut config = Self::default();
+        let mut section = Section::None;
 
         for line in conf.lines() {
             let line = line.trim();
-
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
 
-            if line.starts_with('[') && line.ends_with(']') {
-                current = line[1..line.len() - 1].to_string();
-                sections.entry(current.clone()).or_default();
+            if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = match name.trim() {
+                    "Interface" => Section::Interface,
+                    "Peer" => {
+                        config.peers.push(WgPeer::default());
+                        Section::Peer
+                    }
+                    _ => Section::Other,
+                };
             } else if let Some((k, v)) = line.split_once('=') {
-                sections
-                    .entry(current.clone())
-                    .or_default()
-                    .insert(k.trim().to_string(), v.trim().to_string());
+                let (k, v) = (k.trim(), v.trim());
+                match section {
+                    Section::Interface => match k {
+                        "PrivateKey" => config.interface.private_key = Some(v.to_owned()),
+                        "ListenPort" => config.interface.listen_port = Some(v.to_owned()),
+                        "Address" => config.interface.addresses.push(v.to_owned()),
+                        "MTU" => config.interface.mtu = Some(v.to_owned()),
+                        _ => {}
+                    },
+                    Section::Peer => {
+                        if let Some(peer) = config.peers.last_mut() {
+                            match k {
+                                "PublicKey" => peer.public_key = Some(v.to_owned()),
+                                "PresharedKey" => peer.preshared_key = Some(v.to_owned()),
+                                "Endpoint" => peer.endpoint = Some(v.to_owned()),
+                                "AllowedIPs" => peer.allowed_ips.push(v.to_owned()),
+                                "PersistentKeepalive" => {
+                                    peer.persistent_keepalive = Some(v.to_owned());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Section::None | Section::Other => {}
+                }
             }
         }
 
-        Self { sections }
-    }
-
-    pub fn get(&self, section: &str, field: &str) -> Result<&str, ManndError> {
-        self.sections
-            .get(section)
-            .ok_or_else(|| ManndError::SectionNotFound(section.into()))?
-            .get(field)
-            .map(String::as_str)
-            .ok_or_else(|| ManndError::PropertyNotFound(field.into()))
+        config
     }
 
     pub fn addresses(&self) -> Result<Vec<(IpAddr, u8)>, ManndError> {
-        self.get("Interface", "Address")
-            .map_err(|_| ManndError::WgIps)
-            .and_then(parse_prefixes)
+        let mut out = Vec::new();
+        for raw in &self.interface.addresses {
+            out.extend(parse_prefixes(raw)?);
+        }
+        if out.is_empty() {
+            return Err(ManndError::WgIps);
+        }
+        Ok(out)
     }
 
     pub fn allowed_ips(&self) -> Result<Vec<(IpAddr, u8)>, ManndError> {
-        parse_prefixes(self.get("Peer", "AllowedIPs")?)
+        if self.peers.is_empty() {
+            return Err(ManndError::SectionNotFound("Peer".into()));
+        }
+        let mut out = Vec::new();
+        for peer in &self.peers {
+            for raw in &peer.allowed_ips {
+                out.extend(parse_prefixes(raw)?);
+            }
+        }
+        if out.is_empty() {
+            return Err(ManndError::PropertyNotFound("AllowedIPs".into()));
+        }
+        Ok(out)
     }
 
     pub fn mtu(&self) -> Result<Option<u32>, ManndError> {
-        match self.get("Interface", "MTU") {
-            Ok(mtu) => Ok(Some(mtu.parse()?)),
-            Err(_) => Ok(None),
-        }
+        self.interface
+            .mtu
+            .as_deref()
+            .map(|m| {
+                m.parse()
+                    .map_err(|_| ManndError::InvalidPropertyFormat(format!("invalid MTU: {m}")))
+            })
+            .transpose()
     }
 
-    pub fn get_partial(&self, filter: &HashMap<String, Vec<String>>) -> Result<Self, ManndError> {
-        let mut sections: HashMap<String, HashMap<String, String>> = HashMap::new();
-        for (section, fields) in filter {
-            let src_section = self
-                .sections
-                .get(section)
-                .ok_or_else(|| ManndError::SectionNotFound(section.clone()))?;
-            let mut kept: HashMap<String, String> = HashMap::new();
-            for field in fields {
-                // most fields are optional, e.g. ListenPort or ListenPort-less peers
-                if let Some(val) = src_section.get(field) {
-                    kept.insert(field.clone(), val.clone());
-                }
+    // `wg setconf` rejects wg-quick keys (Address, DNS, MTU) and requires FwMark
+    // so encrypted packets bypass the tunnel routing rule.
+    pub fn write_setconf<W: Write>(&self, writer: &mut W, fwmark: u8) -> Result<(), ManndError> {
+        let private_key = self
+            .interface
+            .private_key
+            .as_deref()
+            .ok_or_else(|| ManndError::PropertyNotFound("PrivateKey".into()))?;
+        if self.peers.is_empty() {
+            return Err(ManndError::SectionNotFound("Peer".into()));
+        }
+
+        writeln!(writer, "[Interface]")?;
+        writeln!(writer, "PrivateKey = {private_key}")?;
+        if let Some(port) = &self.interface.listen_port {
+            writeln!(writer, "ListenPort = {port}")?;
+        }
+        writeln!(writer, "FwMark = {fwmark}")?;
+        writeln!(writer)?;
+
+        for peer in &self.peers {
+            writeln!(writer, "[Peer]")?;
+            if let Some(key) = &peer.public_key {
+                writeln!(writer, "PublicKey = {key}")?;
             }
-            sections.insert(section.clone(), kept);
-        }
-        Ok(Self { sections })
-    }
-
-    pub fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
-        for (section, fields) in &self.sections {
-            writeln!(writer, "[{section}]")?;
-            for (key, value) in fields {
-                writeln!(writer, "{key} = {value}")?;
+            if let Some(psk) = &peer.preshared_key {
+                writeln!(writer, "PresharedKey = {psk}")?;
+            }
+            if let Some(endpoint) = &peer.endpoint {
+                writeln!(writer, "Endpoint = {endpoint}")?;
+            }
+            if !peer.allowed_ips.is_empty() {
+                writeln!(writer, "AllowedIPs = {}", peer.allowed_ips.join(", "))?;
+            }
+            if let Some(keepalive) = &peer.persistent_keepalive {
+                writeln!(writer, "PersistentKeepalive = {keepalive}")?;
             }
             writeln!(writer)?;
         }
-        writer.flush()
+
+        writer.flush()?;
+        Ok(())
     }
 }
 
-/// Comma or whitespace separated `address/prefix` lists, as used by `Address`
-/// and `AllowedIPs`. Without a prefix the address is a single host.
+fn is_conf_filename(name: &str) -> bool {
+    name != ".conf" && Path::new(name).extension().is_some_and(|ext| ext == "conf")
+}
+
 fn parse_prefixes(list: &str) -> Result<Vec<(IpAddr, u8)>, ManndError> {
     list.split(|c: char| c == ',' || c.is_whitespace())
         .filter(|entry| !entry.is_empty())
@@ -121,7 +217,9 @@ fn parse_prefixes(list: &str) -> Result<Vec<(IpAddr, u8)>, ManndError> {
             let prefix = match prefix.is_empty() {
                 true if addr.is_ipv4() => 32,
                 true => 128,
-                false => prefix.parse()?,
+                false => prefix.parse().map_err(|_| {
+                    ManndError::InvalidPropertyFormat(format!("invalid prefix: {prefix}"))
+                })?,
             };
             Ok((addr, prefix))
         })
@@ -148,7 +246,7 @@ fn profile_filename(path: &Path) -> Result<&str, ManndError> {
     let filename = filename.to_str().ok_or_else(|| {
         ManndError::OperationFailed("WireGuard profile name is not valid UTF-8".into())
     })?;
-    if !filename.ends_with(".conf") || filename == ".conf" {
+    if !is_conf_filename(filename) {
         return Err(ManndError::OperationFailed(
             "WireGuard profile must have a .conf extension".into(),
         ));
@@ -181,40 +279,28 @@ mod tests {
             assert!(profile_filename(Path::new(path)).is_err(), "{path}");
         }
     }
+
     #[test]
     fn parses_sections_comments_whitespace_and_values_with_equals() {
         let config = WgConfig::parse_str(
-            "  # comment\n\n [Interface] \n # ignored assignment = value\n PrivateKey = key==value \n ListenPort=51820\n\n[Peer]\n PublicKey = peer-key\n",
+            "  # comment\n\n [Interface] \n # ignored assignment = value\n PrivateKey = key==value \n ListenPort=51820\n\n[Peer]\n PublicKey = peer-key\n PresharedKey = psk==1\n PersistentKeepalive = 25\n",
         );
 
-        assert_eq!(config.get("Interface", "PrivateKey").unwrap(), "key==value");
-        assert_eq!(config.get("Interface", "ListenPort").unwrap(), "51820");
-        assert_eq!(config.get("Peer", "PublicKey").unwrap(), "peer-key");
-        assert!(matches!(
-            config.get("Interface", "Address"),
-            Err(ManndError::PropertyNotFound(field)) if field == "Address"
-        ));
+        assert_eq!(config.interface.private_key.as_deref(), Some("key==value"));
+        assert_eq!(config.interface.listen_port.as_deref(), Some("51820"));
+        assert_eq!(config.interface.addresses, Vec::<String>::new());
+        assert_eq!(config.peers.len(), 1);
+        assert_eq!(config.peers[0].public_key.as_deref(), Some("peer-key"));
+        assert_eq!(config.peers[0].preshared_key.as_deref(), Some("psk==1"));
+        assert_eq!(config.peers[0].persistent_keepalive.as_deref(), Some("25"));
     }
 
     #[test]
-    fn reports_missing_sections_and_properties() {
-        let config = WgConfig::parse_str("[Interface]\nPrivateKey = key\n");
-
-        assert!(matches!(
-            config.get("Peer", "PublicKey"),
-            Err(ManndError::SectionNotFound(section)) if section == "Peer"
-        ));
-        assert!(matches!(
-            config.get("Interface", "ListenPort"),
-            Err(ManndError::PropertyNotFound(property)) if property == "ListenPort"
-        ));
-    }
-
-    #[test]
-    fn parses_addresses_and_allowed_ips() {
+    fn parses_addresses_and_allowed_ips_across_multiple_peers() {
         let config = WgConfig::parse_str(
             "[Interface]\nAddress = 10.2.0.5/32, 10.3.0.0/24\n\
-             [Peer]\nAllowedIPs = 0.0.0.0/0,::/0 10.9.9.9\n",
+             [Peer]\nAllowedIPs = 0.0.0.0/0,::/0\n\
+             [Peer]\nAllowedIPs = 10.9.9.9\n",
         );
 
         assert_eq!(
@@ -241,14 +327,21 @@ mod tests {
     }
 
     #[test]
-    fn reports_a_config_without_an_address() {
+    fn reports_missing_address_or_peers() {
         let config = WgConfig::parse_str("[Interface]\nPrivateKey = key\n");
         assert!(matches!(config.addresses(), Err(ManndError::WgIps)));
 
         let config = WgConfig::parse_str("[Interface]\nAddress = 10.0.0.1/32\n");
         assert!(matches!(
             config.allowed_ips(),
-            Err(ManndError::SectionNotFound(_))
+            Err(ManndError::SectionNotFound(section)) if section == "Peer"
+        ));
+
+        let no_allowed =
+            WgConfig::parse_str("[Interface]\nPrivateKey = k\n[Peer]\nPublicKey = p\n");
+        assert!(matches!(
+            no_allowed.allowed_ips(),
+            Err(ManndError::PropertyNotFound(prop)) if prop == "AllowedIPs"
         ));
     }
 
@@ -269,41 +362,58 @@ mod tests {
     }
 
     #[test]
-    fn selects_fields_and_writes_a_parseable_partial_config() {
+    fn write_setconf_preserves_multiple_peers_and_filters_wg_quick_fields() {
         let config = WgConfig::parse_str(
-            "[Interface]\nPrivateKey = private\nListenPort = 51820\nAddress = 10.0.0.1/32\n[Peer]\nPublicKey = public\nEndpoint = example.org:1234\nAllowedIPs = 0.0.0.0/0\n",
+            "[Interface]\nPrivateKey = private\nListenPort = 51820\nAddress = 10.0.0.1/32\nDNS = 1.1.1.1\n\
+             [Peer]\nPublicKey = pub1\nPresharedKey = psk1\nEndpoint = a.example:51820\nAllowedIPs = 10.0.0.0/24\nPersistentKeepalive = 25\n\
+             [Peer]\nPublicKey = pub2\nAllowedIPs = 0.0.0.0/0\n",
         );
-        let filter = HashMap::from([
-            (
-                "Interface".to_string(),
-                vec!["PrivateKey".to_string(), "ListenPort".to_string()],
-            ),
-            (
-                "Peer".to_string(),
-                vec!["PublicKey".to_string(), "AllowedIPs".to_string()],
-            ),
-        ]);
-        let partial = config.get_partial(&filter).unwrap();
-
-        assert_eq!(partial.sections["Interface"].len(), 2);
-        assert!(!partial.sections["Interface"].contains_key("Address"));
-        assert_eq!(partial.sections["Peer"].len(), 2);
-        assert!(!partial.sections["Peer"].contains_key("Endpoint"));
-
-        // absent fields are optional and are left out instead of failing
-        let portless = WgConfig::parse_str("[Interface]\nPrivateKey = private\n");
-        let filter = HashMap::from([(
-            "Interface".to_string(),
-            vec!["PrivateKey".to_string(), "ListenPort".to_string()],
-        )]);
-        let portless = portless.get_partial(&filter).unwrap();
-        assert_eq!(portless.sections["Interface"].len(), 1);
 
         let mut output = Vec::new();
-        partial.write_to(&mut output).unwrap();
-        let reparsed = WgConfig::parse_str(std::str::from_utf8(&output).unwrap());
-        for (section, fields) in partial.sections {
-            assert_eq!(reparsed.sections[&section], fields);
-        }
+        config.write_setconf(&mut output, 200).unwrap();
+        let text = std::str::from_utf8(&output).unwrap();
+
+        assert_eq!(
+            text,
+            "[Interface]\n\
+             PrivateKey = private\n\
+             ListenPort = 51820\n\
+             FwMark = 200\n\
+             \n\
+             [Peer]\n\
+             PublicKey = pub1\n\
+             PresharedKey = psk1\n\
+             Endpoint = a.example:51820\n\
+             AllowedIPs = 10.0.0.0/24\n\
+             PersistentKeepalive = 25\n\
+             \n\
+             [Peer]\n\
+             PublicKey = pub2\n\
+             AllowedIPs = 0.0.0.0/0\n\
+             \n"
+        );
+
+        let missing_key = WgConfig::parse_str("[Interface]\n[Peer]\nPublicKey = pub1\n");
+        let mut buf = Vec::new();
+        assert!(matches!(
+            missing_key.write_setconf(&mut buf, 200),
+            Err(ManndError::PropertyNotFound(prop)) if prop == "PrivateKey"
+        ));
+    }
+
+    #[test]
+    fn lists_only_regular_conf_files_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("z.conf"), "").unwrap();
+        std::fs::write(dir.path().join("a.conf"), "").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "").unwrap();
+        std::fs::write(dir.path().join(".conf"), "").unwrap();
+        std::fs::create_dir(dir.path().join("sub.conf")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("a.conf"), dir.path().join("link.conf"))
+            .unwrap();
+
+        let uid = unsafe { libc::geteuid() };
+        let safe_dir = SafeDir::open_home(dir.path(), uid).unwrap();
+        assert_eq!(list_conf_files(&safe_dir).unwrap(), ["a.conf", "z.conf"]);
     }
 }

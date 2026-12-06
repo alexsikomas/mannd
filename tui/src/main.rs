@@ -1,16 +1,15 @@
 use futures::{SinkExt, StreamExt};
 use mannd::{
-    UNIX_SOCK_PATH, context,
+    RuntimeContext, UNIX_SOCK_PATH,
     error::ManndError,
-    init_ctx,
     state::messages::{Capability, NetworkAction, NetworkState},
     utils::setup_logging,
 };
-use postcard::{from_bytes_cobs, to_stdvec_cobs};
+use postcard::{from_bytes, to_allocvec};
 use std::{
     error::Error,
     io::ErrorKind,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{ExitCode, Stdio},
     str::FromStr,
     time::Duration,
@@ -27,8 +26,8 @@ use tokio_util::{
 };
 use tracing::Level;
 use tui::{
-    SETTINGS,
     app::{App, Backend},
+    keys::Keymap,
     ui::Theme,
 };
 
@@ -53,19 +52,18 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let uid = unsafe { libc::geteuid() };
-    let settings = init_ctx(uid)?;
+    let (ctx, settings) = RuntimeContext::load(uid)?;
 
     // create log dir before backend can, preventing them from being owned by root
     let max_log_level = Level::from_str(&settings.debug.max_log_level)?;
-    setup_logging(context().storage.join("logs/tui.log"), max_log_level, uid)?;
+    setup_logging(&ctx, Path::new("logs/tui.log"), max_log_level)?;
 
-    SETTINGS
-        .set(settings)
-        .expect("SETTINGS already initialised");
-    Theme::new()?;
+    // Validate theme and keymap before sudo prompt or entering alternate screen.
+    let theme = Theme::from_config(&settings.theme)?;
+    let keymap = Keymap::from_config(&settings.keybinds)?;
 
     let (backend, caps) = connect_backend(uid).await?;
-    App::new(backend, caps).run().await?;
+    App::new(backend, caps, theme, keymap).run().await?;
     Ok(())
 }
 
@@ -152,12 +150,13 @@ fn daemon_bin() -> PathBuf {
 /// that the daemon is alive and free for current client
 async fn handshake(stream: UnixStream) -> Result<(Backend, Capability), ManndError> {
     let mut backend = Framed::new(stream, LengthDelimitedCodec::new());
-    let request = to_stdvec_cobs(&NetworkAction::GetCapabilities)?;
-    let _ = backend.send(Bytes::from(request)).await;
+    let request = to_allocvec(&NetworkAction::GetCapabilities)?;
+    backend.send(Bytes::from(request)).await?;
 
     let reply = timeout(HANDSHAKE_TIMEOUT, async {
         while let Some(frame) = backend.next().await {
-            match from_bytes_cobs::<NetworkState>(&mut frame?)? {
+            let frame = frame?;
+            match from_bytes::<NetworkState>(&frame)? {
                 NetworkState::SetCapabilities(caps) => return Ok(caps),
                 NetworkState::Busy => {
                     return Err(ManndError::ConnectionFailed(

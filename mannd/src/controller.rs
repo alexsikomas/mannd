@@ -1,6 +1,6 @@
 //! # Controller
 //!
-//! Syncronises the various networking backends.
+//! Synchronises the various networking backends.
 //!
 //! ## Backends
 //! - General Wi-Fi
@@ -10,28 +10,31 @@
 //!     - [`WireGuard`](crate::wireguard)
 
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc};
-use tokio::sync::RwLock;
-
-use crate::{
-    error::ManndError,
-    netlink::NlRouterWrapper,
-    store::{NetworkId, NetworkProfile, NetworkSummary, WgMeta, WpaState},
-    systemd::systemctl::is_service_active,
-    wireguard::network::Wireguard,
-    wireless::{
-        WifiBackend,
-        agent::{AgentState, IwdAgent},
-        iwd::Iwd,
-        wpa_supplicant::WpaSupplicant,
-    },
-    with_state,
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
 };
 use tracing::{info, instrument};
 use zbus::{Connection, proxy::SignalStream};
 
-/// Used for matching when we don't have the full data
-/// or don't want to send the full data like [`Capabilities`](crate::state::network::Capability)
+use crate::{
+    error::ManndError,
+    store::{
+        ApplicationState, LoadedStore, ManndStore, NetworkId, NetworkProfile, NetworkSummary,
+        WpaState,
+    },
+    systemd::systemctl::is_service_active,
+    utils::validate_profile,
+    wireguard::network::Wireguard,
+    wireless::{
+        WifiBackend,
+        agent::{AgentPassword, IwdAgent},
+        iwd::Iwd,
+        wifi_config::WifiConfig,
+        wpa_supplicant::{WpaInterface, WpaSupplicant},
+    },
+};
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum WifiDaemonType {
     Iwd,
@@ -46,37 +49,45 @@ pub enum WirelessAdapter {
 
 #[derive(Debug)]
 pub struct Controller {
-    pub wifi: Option<WirelessAdapter>,
-    wg: Option<Wireguard<NlRouterWrapper>>,
+    wifi: Option<WirelessAdapter>,
+    wg: Option<Wireguard>,
     connection: Connection,
+    store: ManndStore,
+    app_state: ApplicationState,
+    wpa_state: WpaState,
+    wifi_config: WifiConfig,
 }
 
 macro_rules! dispatch_wifi {
-    ($wifi:expr, $iwd:ident => $iwd_expr:expr, $wpa:ident => $wpa_expr:expr, $none:expr) => {
+    ($wifi:expr, |$backend:ident| $body:expr) => {
         match $wifi {
-            Some(WirelessAdapter::Iwd($iwd)) => $iwd_expr,
-            Some(WirelessAdapter::Wpa($wpa)) => $wpa_expr,
-            None => $none,
+            Some(WirelessAdapter::Iwd($backend)) => $body,
+            Some(WirelessAdapter::Wpa($backend)) => $body,
+            None => Err(ManndError::NoWifiDaemon),
         }
     };
 }
 
-// Controller connection functions
 impl Controller {
-    #[instrument(err)]
-    pub async fn new() -> Result<Self, ManndError> {
+    #[instrument(err, skip(loaded, wifi_config))]
+    pub async fn new(loaded: LoadedStore, wifi_config: WifiConfig) -> Result<Self, ManndError> {
         let connection = Connection::system().await?;
         Ok(Self {
             wifi: None,
             wg: None,
             connection,
+            store: loaded.store,
+            app_state: loaded.app,
+            wpa_state: loaded.wpa,
+            wifi_config,
         })
     }
 
-    /// Tries to connect to Wi-Fi adapter, emits warning on fail
     pub async fn connect_wifi_adapter(&mut self) {
-        let mut opt = is_service_active(&self.connection, "iwd").await;
-        if opt.is_some_and(|v| v) {
+        if is_service_active(&self.connection, "iwd")
+            .await
+            .is_some_and(|v| v)
+        {
             match self.connect_iwd().await {
                 Ok(()) => info!("Wi-Fi Daemon Connected: iwd"),
                 Err(e) => tracing::error!("Failed to init iwd: {e}"),
@@ -84,8 +95,10 @@ impl Controller {
             return;
         }
 
-        opt = is_service_active(&self.connection, "wpa_supplicant").await;
-        if opt.is_some_and(|v| v) {
+        if is_service_active(&self.connection, "wpa_supplicant")
+            .await
+            .is_some_and(|v| v)
+        {
             match self.connect_wpa().await {
                 Ok(()) => info!("Wi-Fi Daemon Connected: wpa_supplicant"),
                 Err(e) => tracing::error!("Failed to init wpa_supplicant: {e}"),
@@ -96,17 +109,15 @@ impl Controller {
         tracing::warn!("Could not connect to any Wi-Fi daemon.");
     }
 
-    /// Connects to the `iwd` Wi-Fi adapter, if found and sets
-    /// up an agent dbus for psk sharing
     #[instrument(err, skip(self))]
     async fn connect_iwd(&mut self) -> Result<(), ManndError> {
-        let agent_state = Arc::new(RwLock::new(AgentState::default()));
+        let password: AgentPassword = Arc::new(Mutex::new(None));
         let conn = zbus::connection::Builder::system()
-            .serve_at("/org/mannd/IwdAgent", IwdAgent::new(agent_state.clone()))
+            .serve_at("/org/mannd/IwdAgent", IwdAgent::new(Arc::clone(&password)))
             .build()
             .await?;
 
-        let iwd = Iwd::new(conn.clone(), agent_state.clone()).await?;
+        let iwd = Iwd::new(conn.clone(), password).await?;
         self.connection = conn;
         iwd.register_agent().await?;
         self.wifi = Some(WirelessAdapter::Iwd(iwd));
@@ -115,44 +126,32 @@ impl Controller {
 
     #[instrument(err, skip(self))]
     async fn connect_wpa(&mut self) -> Result<(), ManndError> {
-        let wpa_state = with_state(|state| state.db.get_wpa_state())
-            .transpose()?
-            .unwrap_or(WpaState::default());
-
-        let wpa = WpaSupplicant::new(wpa_state, self.connection.clone()).await?;
-
+        let wpa = WpaSupplicant::new(
+            self.wpa_state.active_interface_name.as_deref(),
+            &self.wifi_config,
+            self.connection.clone(),
+        )
+        .await?;
+        self.wpa_state.active_interface_name = wpa.active_interface_name().map(str::to_owned);
+        self.persist_wpa_state()?;
         self.wifi = Some(WirelessAdapter::Wpa(wpa));
         Ok(())
     }
 
     #[instrument(err, skip(self))]
-    /// Starts the wireguard netlink interface, sets the status
-    /// down to not ruin internet connectivity
-    pub async fn start_wireguard(&mut self) -> Result<(), ManndError> {
-        let wg = Wireguard::new().await?;
-        self.wg = Some(wg);
-        Ok(())
-    }
-
-    #[instrument(err, skip(self))]
-    /// Updates the wireguad files in the state database
-    pub fn update_wireguard_state(&self) -> Result<(Vec<String>, Vec<WgMeta>), ManndError> {
-        with_state(|state| state.db.write_wg_files()).transpose()?;
-        with_state(|state| state.db.ordered_wg_files()).ok_or(ManndError::OperationFailed(
-            "Failed to get ordered WireGuard files".into(),
-        ))?
-    }
-
-    #[instrument(err, skip(self))]
-    /// Connects a configuration, starting the interface if it isn't running
     pub async fn connect_wireguard_conf(&mut self, file: &Path) -> Result<(), ManndError> {
-        if self.wg.is_none() {
-            self.start_wireguard().await?;
-        }
+        let wg = match &mut self.wg {
+            Some(wg) => wg,
+            None => self.wg.insert(Wireguard::new().await?),
+        };
+        wg.connect_conf(file).await
+    }
 
+    #[instrument(err, skip(self))]
+    pub async fn disconnect_wireguard(&mut self) -> Result<(), ManndError> {
         match &mut self.wg {
-            Some(wg) => wg.connect_conf(file).await,
-            None => Err(ManndError::WgAccess),
+            Some(wg) if wg.is_active() => wg.disconnect().await,
+            _ => Ok(()),
         }
     }
 
@@ -161,128 +160,152 @@ impl Controller {
             .await
             .unwrap_or(false)
     }
-}
 
-// Controller actions on backends
-impl Controller {
-    /// Starts a scan, returning the signal that fires once it is done or
-    /// `None` if one was already running
     #[instrument(err, skip_all)]
-    pub async fn scan(&self) -> Result<Option<SignalStream<'static>>, ManndError> {
-        dispatch_wifi!(
-            &self.wifi,
-            iwd => iwd.scan_networks().await,
-            wpa => wpa.scan_networks().await,
-            Err(ManndError::OperationFailed("No wifi daemon found".into()))
-        )
+    pub async fn scan(&self) -> Result<SignalStream<'static>, ManndError> {
+        dispatch_wifi!(&self.wifi, |b| b.scan_networks().await)
     }
 
     #[instrument(err, skip_all)]
-    pub async fn connect_network(&self, profile: &NetworkProfile) -> Result<(), ManndError> {
-        dispatch_wifi!(&self.wifi,
-        iwd => iwd.connect_network(profile).await,
-        wpa => wpa.connect_network(profile).await,
-        {
-            tracing::error!("No wireless daemon found.");
-            Ok(())
-        })
+    pub async fn connect_network(&mut self, profile: &NetworkProfile) -> Result<(), ManndError> {
+        validate_profile(profile)?;
+        dispatch_wifi!(&self.wifi, |b| b.connect_network(profile).await)?;
+
+        // iwd persists profiles under /var/lib/iwd; only wpa_supplicant relies on mannd's store.
+        if matches!(self.wifi, Some(WirelessAdapter::Wpa(_))) {
+            if let Some(existing) = self
+                .app_state
+                .saved_networks
+                .iter_mut()
+                .find(|n| n.id == profile.id)
+            {
+                *existing = profile.clone();
+            } else {
+                self.app_state.saved_networks.push(profile.clone());
+            }
+            if let Err(e) = self.store.write_app_state(&self.app_state) {
+                tracing::warn!("Failed to persist saved Wi-Fi profile: {e}");
+            }
+        }
+        Ok(())
     }
 
     #[instrument(err, skip_all)]
     pub async fn connect_known(&self, id: &NetworkId) -> Result<(), ManndError> {
-        dispatch_wifi!(&self.wifi,
-        iwd => iwd.connect_known(id).await,
-        wpa => wpa.connect_known(id).await,
-        {
-            tracing::error!("No wireless daemon found.");
-            Ok(())
-        })
+        if !id.security.is_supported() {
+            return Err(ManndError::UnsupportedSecurity(id.security));
+        }
+        let saved = self.app_state.saved_networks.iter().find(|p| p.id == *id);
+        dispatch_wifi!(&self.wifi, |b| b.connect_known(id, saved).await)
     }
 
     #[instrument(err, skip(self))]
     pub async fn disconnect_network(&self) -> Result<(), ManndError> {
-        dispatch_wifi!(&self.wifi,
-        iwd => iwd.disconnect().await,
-        wpa => wpa.disconnect().await,
-        {
-            tracing::error!("Tried to disconnect but no wifi adapter was initalised.");
-            return Err(ManndError::OperationFailed(
-                "No adapter to be able to disconnect from networks".to_string(),
-            ));
-        })
+        dispatch_wifi!(&self.wifi, |b| b.disconnect().await)
     }
 
     #[instrument(err, skip_all)]
-    pub async fn remove_network(&self, id: &NetworkId) -> Result<(), ManndError> {
-        dispatch_wifi!(&self.wifi,
-            iwd => iwd.forget_network(id).await,
-            wpa => wpa.forget_network(id).await,
-            Ok(())
-        )
-    }
-
-    #[instrument(err, skip(self))]
-    pub async fn remove_wireguard_iface(&mut self) -> Result<(), ManndError> {
-        match &mut self.wg {
-            Some(wg) => {
-                wg.disconnect().await?;
-                self.wg = None;
-                Ok(())
+    pub async fn remove_network(&mut self, id: &NetworkId) -> Result<(), ManndError> {
+        dispatch_wifi!(&self.wifi, |b| b.forget_network(id).await)?;
+        if matches!(self.wifi, Some(WirelessAdapter::Wpa(_))) {
+            self.app_state.saved_networks.retain(|n| n.id != *id);
+            if let Err(e) = self.store.write_app_state(&self.app_state) {
+                tracing::warn!("Failed to persist forgotten Wi-Fi profile: {e}");
             }
-            None => Err(ManndError::WgAccess),
-        }
-    }
-
-    /// Performs cleanup before the app exits
-    #[instrument(err, skip(self))]
-    pub async fn exit(&self) -> Result<(), ManndError> {
-        match &self.wifi {
-            Some(WirelessAdapter::Iwd(iwd)) => {
-                iwd.unregister_agent().await?;
-            }
-            Some(WirelessAdapter::Wpa(_wpa)) => {}
-            None => {}
         }
         Ok(())
     }
-}
 
-// get information
-impl Controller {
     #[instrument(err, skip(self))]
-    pub async fn get_networks(&mut self) -> Result<Vec<NetworkSummary>, ManndError> {
-        dispatch_wifi!(&mut self.wifi,
-            iwd => iwd.get_networks().await,
-            wpa => wpa.get_networks().await,
-            Err(ManndError::NetworkNotFound))
+    pub async fn get_networks(&self) -> Result<Vec<NetworkSummary>, ManndError> {
+        let mut networks = dispatch_wifi!(&self.wifi, |b| {
+            b.get_networks(
+                &self.app_state.saved_networks,
+                self.wifi_config.ui.show_hidden_networks,
+            )
+            .await
+        })?;
+        self.wifi_config
+            .ui
+            .sort_networks_by
+            .sort_networks(&mut networks);
+        Ok(networks)
     }
 
     pub const fn get_wifi_daemon_type(&self) -> Option<WifiDaemonType> {
         match self.wifi {
             Some(WirelessAdapter::Iwd(_)) => Some(WifiDaemonType::Iwd),
             Some(WirelessAdapter::Wpa(_)) => Some(WifiDaemonType::Wpa),
-            _ => None,
+            None => None,
         }
     }
 
-    pub const fn is_wireguard_connected(&self) -> bool {
-        self.wg.is_some()
+    pub fn is_wireguard_connected(&self) -> bool {
+        self.wg.as_ref().is_some_and(Wireguard::is_active)
     }
-}
 
-impl Controller {
-    // wpa only
     #[instrument(err, skip(self))]
-    #[allow(dead_code)]
-    pub async fn wpa_create_interface(&mut self, ifname: &str) -> Result<(), ManndError> {
-        if let Some(WirelessAdapter::Wpa(wpa)) = &mut self.wifi {
-            wpa.create_interface(ifname).await?;
-            return Ok(());
-        }
+    pub async fn wpa_interfaces(&self) -> Result<Vec<WpaInterface>, ManndError> {
+        self.wpa_ref()?.get_interfaces().await
+    }
 
-        Err(ManndError::OperationFailed(
-            "Tried to use wpa only method while iwd active.".into(),
-        ))
+    #[instrument(err, skip(self))]
+    pub async fn wpa_create_interface(&mut self, ifname: &str) -> Result<(), ManndError> {
+        let config = &self.wifi_config;
+        let wpa = match &mut self.wifi {
+            Some(WirelessAdapter::Wpa(wpa)) => wpa,
+            Some(WirelessAdapter::Iwd(_)) => {
+                return Err(ManndError::OperationFailed(
+                    "WPA interface actions require wpa_supplicant".into(),
+                ));
+            }
+            None => return Err(ManndError::NoWifiDaemon),
+        };
+        wpa.create_interface(ifname, config).await?;
+        self.wpa_state.active_interface_name = wpa.active_interface_name().map(str::to_owned);
+        self.persist_wpa_state()
+    }
+
+    #[instrument(err, skip(self))]
+    pub async fn wpa_remove_interface(&mut self, ifname: &str) -> Result<(), ManndError> {
+        let config = &self.wifi_config;
+        let wpa = match &mut self.wifi {
+            Some(WirelessAdapter::Wpa(wpa)) => wpa,
+            Some(WirelessAdapter::Iwd(_)) => {
+                return Err(ManndError::OperationFailed(
+                    "WPA interface actions require wpa_supplicant".into(),
+                ));
+            }
+            None => return Err(ManndError::NoWifiDaemon),
+        };
+        wpa.remove_interface(ifname, config).await?;
+        self.wpa_state.active_interface_name = wpa.active_interface_name().map(str::to_owned);
+        self.persist_wpa_state()
+    }
+
+    pub async fn exit(&mut self) {
+        if let Some(WirelessAdapter::Iwd(iwd)) = &self.wifi
+            && let Err(e) = iwd.unregister_agent().await
+        {
+            tracing::warn!("Failed to unregister iwd agent on exit: {e}");
+        }
+        if let Err(e) = self.store.write_app_state(&self.app_state) {
+            tracing::warn!("Failed to save app state on exit: {e}");
+        }
+    }
+
+    fn wpa_ref(&self) -> Result<&WpaSupplicant, ManndError> {
+        match &self.wifi {
+            Some(WirelessAdapter::Wpa(wpa)) => Ok(wpa),
+            Some(WirelessAdapter::Iwd(_)) => Err(ManndError::OperationFailed(
+                "WPA interface actions require wpa_supplicant".into(),
+            )),
+            None => Err(ManndError::NoWifiDaemon),
+        }
+    }
+
+    fn persist_wpa_state(&self) -> Result<(), ManndError> {
+        self.store.write_wpa_state(&self.wpa_state)
     }
 }
 
@@ -291,12 +314,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[instrument(err)]
     async fn test_new_controller() -> Result<(), ManndError> {
-        let controller = Controller::new().await;
-        match controller {
-            Ok(_) => Ok(()),
-            Err(e) => Err(e),
-        }
+        let file = tempfile::NamedTempFile::new()?;
+        let db = redb::Database::create(file.path())?;
+        let loaded = LoadedStore {
+            store: ManndStore::init_from_db(db),
+            app: ApplicationState::default(),
+            wpa: WpaState::default(),
+        };
+        let _controller = Controller::new(loaded, WifiConfig::default()).await?;
+        Ok(())
     }
 }

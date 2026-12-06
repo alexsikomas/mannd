@@ -4,7 +4,7 @@
 //! a file descriptor so later operations cannot be redirected by path swaps.
 
 use std::{
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -100,25 +100,8 @@ impl SafeDir {
         Ok(dir)
     }
 
-    pub(crate) fn ensure_user_subdir(&self, name: &str, owner: u32) -> io::Result<Self> {
-        self.ensure_user_subdir_name(std::ffi::OsStr::new(name), owner)
-    }
-
     pub(crate) fn ensure_private_subdir(&self, name: &str, owner: u32) -> io::Result<Self> {
-        let name = component_name(std::ffi::OsStr::new(name))?;
-        let dir = match self.open_subdir_cstr(&name) {
-            Ok(dir) => dir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                match mkdirat(&self.file, &name, 0o700) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(e),
-                }
-                self.open_subdir_cstr(&name)?
-            }
-            Err(e) => return Err(e),
-        };
-
+        let (dir, _) = self.open_or_create_subdir(OsStr::new(name))?;
         let metadata = dir.file.metadata()?;
         if !metadata.is_dir() || metadata.uid() != owner {
             return Err(permission_denied());
@@ -129,17 +112,34 @@ impl SafeDir {
 
     pub(crate) fn read_to_string(&self, name: &str, max_bytes: usize) -> io::Result<String> {
         let mut file = self.open_read_file(name)?;
-        let mut contents = String::new();
-        Read::by_ref(&mut file)
-            .take(max_bytes.saturating_add(1) as u64)
-            .read_to_string(&mut contents)?;
-        if contents.len() > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "configuration file is too large",
-            ));
+        read_bounded(&mut file, max_bytes)
+    }
+
+    pub(crate) fn read_or_create_user_file(
+        &self,
+        name: &str,
+        max_bytes: usize,
+        owner: u32,
+        create_if_missing: bool,
+        default: impl FnOnce() -> String,
+    ) -> io::Result<String> {
+        match self.read_to_string(name, max_bytes) {
+            Ok(raw) => Ok(raw),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let content = default();
+                if !create_if_missing {
+                    return Ok(content);
+                }
+                match self.create_user_file(name, content.as_bytes(), owner) {
+                    Ok(()) => Ok(content),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        self.read_to_string(name, max_bytes)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
         }
-        Ok(contents)
     }
 
     pub(crate) fn read_root_file_to_string(
@@ -152,18 +152,7 @@ impl SafeDir {
         if metadata.uid() != 0 || metadata.nlink() != 1 || metadata.mode() & 0o022 != 0 {
             return Err(permission_denied());
         }
-
-        let mut contents = String::new();
-        Read::by_ref(&mut file)
-            .take(max_bytes.saturating_add(1) as u64)
-            .read_to_string(&mut contents)?;
-        if contents.len() > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "configuration file is too large",
-            ));
-        }
-        Ok(contents)
+        read_bounded(&mut file, max_bytes)
     }
 
     pub(crate) fn open_read_file(&self, name: &str) -> io::Result<File> {
@@ -181,7 +170,8 @@ impl SafeDir {
         contents: &[u8],
         owner: u32,
     ) -> io::Result<()> {
-        if unsafe { libc::geteuid() } != 0 && unsafe { libc::geteuid() } != owner {
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 && euid != owner {
             return Err(permission_denied());
         }
 
@@ -190,7 +180,7 @@ impl SafeDir {
             self.open_file_cstr(&name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
         file.write_all(contents)?;
         fchmod(&file, 0o600)?;
-        if unsafe { libc::geteuid() } == 0 && owner != 0 {
+        if euid == 0 && owner != 0 {
             fchown(&file, owner)?;
         }
         Ok(())
@@ -239,40 +229,54 @@ impl SafeDir {
         Ok(file)
     }
 
+    pub(crate) fn list_regular_files(&self) -> io::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", self.file.as_raw_fd()))? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
     pub(crate) fn rename_file(&self, from: &str, to: &str) -> io::Result<()> {
         let from = component_name(std::ffi::OsStr::new(from))?;
         let to = component_name(std::ffi::OsStr::new(to))?;
+        let dir_fd = self.file.as_raw_fd();
         // SAFETY: both names are live NUL-terminated strings and self.file is a live dir fd.
-        let result = unsafe {
-            libc::renameat(
-                self.file.as_raw_fd(),
-                from.as_ptr(),
-                self.file.as_raw_fd(),
-                to.as_ptr(),
-            )
-        };
+        let result = unsafe { libc::renameat(dir_fd, from.as_ptr(), dir_fd, to.as_ptr()) };
         if result < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
-    fn ensure_user_subdir_name(&self, name: &std::ffi::OsStr, owner: u32) -> io::Result<Self> {
+    fn open_or_create_subdir(&self, name: &OsStr) -> io::Result<(Self, bool)> {
         let name = component_name(name)?;
-        let (dir, created) = match self.open_subdir_cstr(&name) {
-            Ok(dir) => (dir, false),
+        match self.open_subdir_cstr(&name) {
+            Ok(dir) => Ok((dir, false)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let created = match mkdirat(&self.file, &name, 0o700) {
                     Ok(()) => true,
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
                     Err(e) => return Err(e),
                 };
-                (self.open_subdir_cstr(&name)?, created)
+                Ok((self.open_subdir_cstr(&name)?, created))
             }
-            Err(e) => return Err(e),
-        };
+            Err(e) => Err(e),
+        }
+    }
 
-        if created && unsafe { libc::geteuid() } == 0 && owner != 0 {
+    fn ensure_user_subdir_name(&self, name: &OsStr, owner: u32) -> io::Result<Self> {
+        let (dir, created) = self.open_or_create_subdir(name)?;
+        if created
+            && unsafe { libc::geteuid() } == 0
+            && owner != 0
+            && dir.file.metadata()?.uid() == 0
+        {
             fchown(&dir.file, owner)?;
         }
         verify_dir(&dir.file, owner, false)?;
@@ -308,6 +312,20 @@ impl SafeDir {
         // SAFETY: fd is newly returned by openat and is owned by this File.
         Ok(unsafe { File::from_raw_fd(fd) })
     }
+}
+
+fn read_bounded(file: &mut File, max_bytes: usize) -> io::Result<String> {
+    let mut contents = String::new();
+    Read::by_ref(file)
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_to_string(&mut contents)?;
+    if contents.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "configuration file is too large",
+        ));
+    }
+    Ok(contents)
 }
 
 fn verify_dir(file: &File, uid: u32, allow_root: bool) -> io::Result<()> {

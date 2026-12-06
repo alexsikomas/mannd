@@ -4,32 +4,13 @@
 //!
 //! Can be used by the frontend aswell.
 
-use std::{
-    ffi::CStr,
-    fmt::Write,
-    fs,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::{Component, PathBuf},
-    str::FromStr,
-};
+use std::{ffi::CString, fmt::Write, fs, net::IpAddr, path::Path};
 
-use neli::{
-    consts::{
-        nl::{NlTypeWrapper, NlmF},
-        rtnl::{Ifla, Rtm},
-    },
-    nl::{NlPayload, NlmsghdrBuilder},
-    rtnl::{Ifinfomsg, IfinfomsgBuilder, RtattrBuilder},
-    socket::asynchronous::NlSocketHandle,
-    types::RtBuffer,
-    utils::Groups,
-};
 use tracing::{Level, instrument};
-use tracing_error::ErrorLayer;
-use tracing_subscriber::{FmtSubscriber, layer::SubscriberExt};
+use tracing_subscriber::FmtSubscriber;
 
 use crate::{
-    context,
+    RuntimeContext,
     error::ManndError,
     safe_fs::SafeDir,
     store::{NetworkProfile, SecurityKind, WifiCredentials},
@@ -38,31 +19,22 @@ use crate::{
 const SYS_NET_PATH: &str = "/sys/class/net";
 const SYS_VIRT_PATH: &str = "/sys/devices/virtual";
 
-/// Opens a log file beneath the configured storage directory.
-pub fn setup_logging(path: PathBuf, max_log_level: Level, uid: u32) -> Result<(), ManndError> {
-    let ctx = context();
-    let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, uid)?;
-    let relative = path
-        .strip_prefix(&ctx.storage)
-        .map_err(|_| ManndError::OperationFailed("Log path must be within storage".to_string()))?;
-    let parts: Vec<_> = relative.components().collect();
-    let Some(Component::Normal(name)) = parts.last() else {
+pub fn setup_logging(
+    ctx: &RuntimeContext,
+    relative_path: &Path,
+    max_log_level: Level,
+) -> Result<(), ManndError> {
+    let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, ctx.uid)?;
+    let parent_rel = relative_path.parent().unwrap_or_else(|| Path::new(""));
+    let Some(name) = relative_path.file_name().and_then(std::ffi::OsStr::to_str) else {
         return Err(ManndError::OperationFailed("Invalid log path".to_string()));
     };
-    let name = name
-        .to_str()
-        .ok_or_else(|| ManndError::OperationFailed("Log path is not valid UTF-8".to_string()))?;
-    let mut parent = storage;
-    for component in &parts[..parts.len() - 1] {
-        let Component::Normal(name) = component else {
-            return Err(ManndError::OperationFailed("Invalid log path".to_string()));
-        };
-        let name = name.to_str().ok_or_else(|| {
-            ManndError::OperationFailed("Log path is not valid UTF-8".to_string())
-        })?;
-        parent = parent.ensure_user_subdir(name, uid)?;
-    }
-    let log_file = parent.open_log_file(name, uid)?;
+    let parent = if parent_rel.as_os_str().is_empty() {
+        storage
+    } else {
+        storage.ensure_relative(parent_rel, ctx.uid)?
+    };
+    let log_file = parent.open_log_file(name, ctx.uid)?;
 
     let subscriber = FmtSubscriber::builder()
         .compact()
@@ -73,174 +45,42 @@ pub fn setup_logging(path: PathBuf, max_log_level: Level, uid: u32) -> Result<()
         .with_line_number(true)
         .finish();
 
-    let subscriber = subscriber.with(ErrorLayer::default());
-
-    match tracing::subscriber::set_global_default(subscriber) {
-        Err(e) => {
-            tracing::error!(
-                "{e}\nCould not set the default subscriber! Continuing without logging."
-            );
-            Err(ManndError::OperationFailed(e.to_string()))
-        }
-        _ => Ok(()),
-    }
-}
-
-#[must_use]
-pub fn ssid_to_hex(ssid: &str) -> String {
-    let bytes = ssid.as_bytes();
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(s, "{b:02x}").unwrap();
-    }
-    s
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|e| ManndError::OperationFailed(e.to_string()))
 }
 
 #[instrument(err)]
-pub async fn get_name(index: u32) -> Result<String, ManndError> {
-    let socket =
-        NlSocketHandle::connect(neli::consts::socket::NlFamily::Route, None, Groups::empty())?;
-    let ifinfomsg = IfinfomsgBuilder::default()
-        .ifi_index(index.cast_signed())
-        .ifi_family(neli::consts::rtnl::RtAddrFamily::Unspecified)
-        .build()?;
-
-    let nlmsg = NlmsghdrBuilder::default()
-        .nl_type(Rtm::Getlink)
-        .nl_flags(NlmF::REQUEST)
-        .nl_payload(NlPayload::Payload(ifinfomsg))
-        .build()?;
-
-    socket.send(&nlmsg).await?;
-
-    let messages = socket.recv_all::<NlTypeWrapper, Ifinfomsg>().await?;
-    for msg in messages.0 {
-        if let Some(payload) = msg.get_payload()
-            && let Some(name) = payload
-                .rtattrs()
-                .get_attr_handle()
-                .get_attribute(Ifla::Ifname)
-            && let Ok(mut name) = String::from_utf8((*name.rta_payload().as_ref()).to_vec())
-        {
-            // remove the \0 char
-            name.remove(name.len() - 1);
-            return Ok(name);
-        }
-    }
-
-    Ok(String::new())
-}
-
-#[instrument(err)]
-pub async fn get_index(interface: &'static str) -> Result<u32, ManndError> {
-    let socket =
-        NlSocketHandle::connect(neli::consts::socket::NlFamily::Route, None, Groups::empty())?;
-
-    let mut index: u32 = 0;
-    let mut buf = RtBuffer::new();
-    buf.push(
-        RtattrBuilder::default()
-            .rta_type(Ifla::Ifname)
-            .rta_payload(interface)
-            .build()?,
-    );
-    let ifinfomsg = IfinfomsgBuilder::default()
-        .ifi_family(neli::consts::rtnl::RtAddrFamily::Unspecified)
-        .rtattrs(buf)
-        .build()?;
-
-    let nlmsg = NlmsghdrBuilder::default()
-        .nl_type(Rtm::Getlink)
-        .nl_flags(NlmF::REQUEST | NlmF::DUMP)
-        .nl_payload(NlPayload::Payload(ifinfomsg))
-        .build()?;
-
-    socket.send(&nlmsg).await?;
-
-    while let Ok(messages) = socket.recv::<NlTypeWrapper, Ifinfomsg>().await {
-        for msg in messages.0 {
-            if let Some(payload) = msg?.get_payload() {
-                let cur_index = payload.ifi_index();
-                if let Some(name) = payload
-                    .rtattrs()
-                    .get_attr_handle()
-                    .get_attribute(Ifla::Ifname)
-                {
-                    let bytes = name.rta_payload().as_ref();
-
-                    match CStr::from_bytes_until_nul(bytes) {
-                        Ok(v) => {
-                            if v.to_string_lossy().into_owned() == interface {
-                                index = (*cur_index).cast_unsigned();
-                                return Ok(index);
-                            }
-                        }
-                        Err(e) => {
-                            tracing::error!("Could not convert into Cstr. {e}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+pub(crate) fn get_index(interface: &str) -> Result<u32, ManndError> {
+    let name = CString::new(interface)
+        .map_err(|_| ManndError::OperationFailed(format!("Device not found: {interface}")))?;
+    // SAFETY: CString guarantees the NUL-terminated input required by libc.
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     if index == 0 {
-        return Err(ManndError::OperationFailed(
-            "Cannot find wg-mannd index!".to_string(),
-        ));
+        return Err(ManndError::OperationFailed(format!(
+            "Device not found: {interface}"
+        )));
     }
     Ok(index)
 }
 
 #[must_use]
 pub fn list_interfaces() -> Vec<String> {
-    let mut res: Vec<String> = vec![];
-    let virt_path = PathBuf::from(SYS_VIRT_PATH);
-    let virt_path_comp: Vec<_> = virt_path.components().collect();
-
-    if let Ok(dir) = fs::read_dir(SYS_NET_PATH) {
-        for entry in dir {
-            if entry.is_err() {
-                continue;
-            }
-            let entry = entry.unwrap();
-
-            // check if device is virtual
-            if let Ok(real_path) = entry.path().canonicalize() {
-                let path_comp: Vec<_> = real_path.components().collect();
-                if !path_comp
-                    .as_slice()
-                    .windows(virt_path_comp.len())
-                    .any(|w| w == virt_path_comp.as_slice())
-                {
-                    res.push(entry.file_name().to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    res
+    fs::read_dir(SYS_NET_PATH)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path().canonicalize().ok()?;
+            (!path.starts_with(SYS_VIRT_PATH))
+                .then(|| entry.file_name().to_string_lossy().into_owned())
+        })
+        .collect()
 }
 
 #[instrument(err)]
 pub fn str_to_ip(inp: &str) -> Result<IpAddr, ManndError> {
-    if inp.contains('.') {
-        Ipv4Addr::from_str(inp).map_or_else(|_| Err(ManndError::StrToIp), |ip| Ok(IpAddr::V4(ip)))
-    } else if inp.contains(':') {
-        Ipv6Addr::from_str(inp).map_or_else(|_| Err(ManndError::StrToIp), |ip| Ok(IpAddr::V6(ip)))
-    } else {
-        Err(ManndError::StrToIp)
-    }
-}
-
-#[must_use]
-pub fn format_mac_address(mac: &[u8]) -> String {
-    if mac.is_empty() {
-        return "N/A".to_string();
-    }
-    mac.iter()
-        .map(|b| format!("{b:02X}"))
-        .collect::<Vec<String>>()
-        .join(":")
+    inp.parse()
+        .map_err(|_| ManndError::InvalidPropertyFormat(format!("invalid IP address: {inp}")))
 }
 
 pub fn validate_profile(profile: &NetworkProfile) -> Result<(), ManndError> {
@@ -252,10 +92,6 @@ pub fn validate_profile(profile: &NetworkProfile) -> Result<(), ManndError> {
 
     if let Some(bssid) = &profile.id.pinned_bssid {
         validate_mac_addr(bssid, "bssid")?;
-    }
-
-    for entry in &profile.options.bssid_blacklist {
-        validate_mac_addr(entry, "bssid_blacklist")?;
     }
 
     validate_credentials(profile.id.security, &profile.credentials)
@@ -273,15 +109,17 @@ pub fn validate_credentials(
         (SecurityKind::Open | SecurityKind::Owe, _) => Err(ManndError::InvalidPropertyFormat(
             "Open/OWE networks do not take credentials".to_string(),
         )),
-        (SecurityKind::Wpa2, WifiCredentials::Passphrase(passphrase)) => {
+        (
+            SecurityKind::Wpa2 | SecurityKind::Wpa3Transition,
+            WifiCredentials::Passphrase(passphrase),
+        ) => {
             let pass = passphrase.expose();
-            let len = pass.len();
-            if !(8..=63).contains(&len) {
+            if !(8..=63).contains(&pass.len()) {
                 return Err(ManndError::PasswordLength);
             }
             if !pass.is_ascii() {
                 return Err(ManndError::InvalidPropertyFormat(
-                    "WPA2 passphrase must be ASCII (8-63 chars)".to_string(),
+                    "WPA passphrase must be ASCII (8-63 chars)".to_string(),
                 ));
             }
             Ok(())
@@ -300,19 +138,6 @@ pub fn validate_credentials(
             if password.is_empty() {
                 return Err(ManndError::InvalidPropertyFormat(
                     "WPA3 SAE password cannot be empty".to_string(),
-                ));
-            }
-            Ok(())
-        }
-        (SecurityKind::Wpa3Transition, WifiCredentials::Passphrase(password)) => {
-            let pass = password.expose();
-            let len = pass.len();
-            if !(8..=63).contains(&len) {
-                return Err(ManndError::PasswordLength);
-            }
-            if !pass.is_ascii() {
-                return Err(ManndError::InvalidPropertyFormat(
-                    "WPA3 transition password must be ASCII (8-63 chars)".to_string(),
                 ));
             }
             Ok(())
@@ -342,7 +167,7 @@ pub fn validate_mac_addr(value: &str, field: &str) -> Result<(), ManndError> {
 }
 
 #[must_use]
-pub fn wpa_bssid_to_string(bssid: Vec<u8>) -> String {
+pub fn wpa_bssid_to_string(bssid: &[u8]) -> String {
     let mut s = String::with_capacity(17); // 12 hex + 5 colons
     for (i, &byte) in bssid.iter().enumerate() {
         if i > 0 {
@@ -451,12 +276,11 @@ mod tests {
     }
 
     #[test]
-    fn validates_network_bssid_and_blacklist_entries() {
+    fn validates_network_pinned_bssid() {
         let mut valid = profile("home", SecurityKind::Open, WifiCredentials::None);
         valid.id = valid
             .id
             .with_pinned_bssid(Some("00:11:22:33:44:55".to_string()));
-        valid.options.bssid_blacklist = vec!["AA:BB:CC:DD:EE:FF".to_string()];
         assert!(validate_profile(&valid).is_ok());
 
         let mut invalid_bssid = profile("home", SecurityKind::Open, WifiCredentials::None);
@@ -465,13 +289,6 @@ mod tests {
             .with_pinned_bssid(Some("not-a-mac".to_string()));
         assert!(matches!(
             validate_profile(&invalid_bssid),
-            Err(ManndError::InvalidPropertyFormat(_))
-        ));
-
-        let mut invalid_blacklist = profile("home", SecurityKind::Open, WifiCredentials::None);
-        invalid_blacklist.options.bssid_blacklist = vec!["also-not-a-mac".to_string()];
-        assert!(matches!(
-            validate_profile(&invalid_blacklist),
             Err(ManndError::InvalidPropertyFormat(_))
         ));
     }

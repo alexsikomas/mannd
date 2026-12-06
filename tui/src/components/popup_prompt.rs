@@ -1,131 +1,61 @@
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Flex, Layout, Offset, Rect},
-    style::{Color, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, Clear, Widget},
+    style::Style,
+    text::Span,
+    widgets::Widget,
 };
 
 use crate::{
-    state::PopupType,
-    ui::{Theme, theme},
+    components::layout::{render_button, render_modal_block},
+    state::{PopupType, prompts::InfoPrompt},
+    ui::Theme,
 };
 
-// Style that should be displayed for each
-// prompt type
-struct PromptMeta {
-    title: String,
-    main_color: Color,
-    secondary_color: Color,
-    text_color: Color,
-}
+pub fn render(prompt: &InfoPrompt, area: Rect, buf: &mut Buffer, theme: &Theme) {
+    let (title, border_color) = match prompt.kind {
+        PopupType::General => (" Info ", theme.primary),
+        PopupType::Error => (" Error ", theme.error),
+    };
 
-pub struct PopupPrompt<'a> {
-    text: &'a String,
-    prompt_type: &'a PopupType,
-}
+    let inner = render_modal_block(
+        area,
+        50,
+        50,
+        title,
+        border_color,
+        theme.foreground,
+        buf,
+        theme,
+    );
 
-impl<'a> PopupPrompt<'a> {
-    pub fn new(text: &'a String, prompt_type: &'a PopupType) -> Self {
-        Self { text, prompt_type }
-    }
-}
+    Span::styled(
+        prompt.reason.as_str(),
+        Style::new()
+            .bg(theme.background)
+            .fg(theme.foreground)
+            .bold(),
+    )
+    .into_centered_line()
+    .render(inner.offset(Offset { x: 0, y: 1 }), buf);
 
-impl Widget for PopupPrompt<'_> {
-    fn render(self, area: Rect, buf: &mut Buffer)
-    where
-        Self: Sized,
-    {
-        let theme = theme();
+    let btn_row = Layout::vertical([Constraint::Min(0), Constraint::Length(3)])
+        .flex(Flex::Center)
+        .split(
+            Layout::horizontal([Constraint::Ratio(1, 3); 3])
+                .flex(Flex::Center)
+                .split(inner)[1],
+        )[1];
+    let btn_area = Layout::horizontal([Constraint::Percentage(50)])
+        .flex(Flex::Center)
+        .spacing(1)
+        .split(btn_row)[0];
 
-        let [main_area] = Layout::vertical([Constraint::Percentage(50)])
-            .flex(Flex::Center)
-            .areas(
-                Layout::horizontal([Constraint::Percentage(50)])
-                    .flex(Flex::Center)
-                    .areas::<1>(area)[0],
-            );
-        Clear.render(main_area, buf);
-
-        buf.set_style(
-            main_area,
-            Style::new()
-                .fg(theme.background.color())
-                .bg(theme.background.color()),
-        );
-
-        let prompt_meta = self.prompt_type.to_info(theme);
-
-        let main_block = Block::new()
-            .borders(Borders::ALL)
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(
-                Style::new()
-                    .bg(theme.background.color())
-                    .fg(prompt_meta.main_color),
-            )
-            .title_top(
-                Line::from(prompt_meta.title)
-                    .centered()
-                    .style(Style::new().fg(prompt_meta.text_color).bold()),
-            );
-
-        let main_inner = main_block.inner(main_area);
-        main_block.render(main_area, buf);
-
-        let span = Span::styled(
-            self.text,
-            Style::new()
-                .bg(theme.background.color())
-                .fg(theme.foreground.color())
-                .bold(),
-        )
-        .into_centered_line();
-
-        span.render(main_inner.offset(Offset { x: 0, y: 1 }), buf);
-
-        let exit_block = Block::new()
-            .borders(Borders::ALL)
-            .border_type(ratatui::widgets::BorderType::Rounded)
-            .style(Style::new().fg(prompt_meta.secondary_color));
-
-        let btn_layout = Layout::vertical([Constraint::Min(0), Constraint::Length(3)])
-            .flex(Flex::Center)
-            .split(
-                Layout::horizontal([Constraint::Ratio(1, 3); 3])
-                    .flex(Flex::Center)
-                    .split(main_inner)[1],
-            );
-
-        let btn_layout = Layout::horizontal([Constraint::Percentage(50)])
-            .flex(Flex::Center)
-            .spacing(1)
-            .split(btn_layout[1]);
-
-        let btn_span = Span::styled("OK", Style::new().fg(prompt_meta.secondary_color).bold())
-            .into_centered_line();
-        let btn_area = exit_block.inner(btn_layout[0]);
-
-        exit_block.render(btn_layout[0], buf);
-        btn_span.render(btn_area, buf);
-    }
-}
-
-impl PopupType {
-    fn to_info(&self, theme: &Theme) -> PromptMeta {
-        match self {
-            PopupType::General => PromptMeta {
-                title: " Info ".to_string(),
-                main_color: theme.primary.color(),
-                secondary_color: theme.secondary.color(),
-                text_color: Color::White,
-            },
-            PopupType::Error => PromptMeta {
-                title: " Error ".to_string(),
-                main_color: theme.error.color(),
-                secondary_color: theme.secondary.color(),
-                text_color: Color::White,
-            },
-        }
-    }
+    render_button(
+        "OK",
+        Style::new().fg(theme.secondary),
+        Style::new().fg(theme.secondary).bold(),
+        btn_area,
+        buf,
+    );
 }

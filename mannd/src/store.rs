@@ -2,43 +2,21 @@
 //!
 //! State persistence for mannd.
 //!
-//! ## Tables
-//! The store currently has the following tables:
-//! [`APPLICATION_TABLE`], [`WG_TABLE`], [`WPA_TABLE`]
-//!
-//! [`APPLICATION_TABLE`] is used for storing the application's
-//! last state, ensures continity between sessions.
-//!
-//! [`WG_TABLE`] stores metadata for wireguard configuration files.
-//! It caches data found in [`WG_DIR`], i.e. files ending in .conf
-//! and their attributes.
-//!
-//! It also contains a country code, this is still under-development.
-//! See [wireguard](crate::wireguard) for more.
+//! The store persists application and wireless daemon state across sessions.
 
-use derive_builder::Builder;
 use postcard::{from_bytes, to_allocvec};
 use redb::{
-    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, TableDefinition, TableError, backends::FileBackend,
+    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, TableDefinition, TableError,
+    backends::FileBackend,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
     fmt, fs,
     io::{self, ErrorKind},
 };
 use tracing::instrument;
 
-use crate::{
-    context,
-    error::ManndError,
-    safe_fs::SafeDir,
-    wireless::{
-        common::NetworkFlags,
-        wifi_config::{BandType, MacRandomization},
-    },
-};
+use crate::{RuntimeContext, error::ManndError, safe_fs::SafeDir, wireless::common::NetworkFlags};
 
 const APP_STATE_KEY: &str = "app_state";
 const WPA_STATE_KEY: &str = "wpa_state";
@@ -46,25 +24,31 @@ const DB_FILE_NAME: &str = "mannd.redb";
 const DB_BACKUP_NAME: &str = "mannd.redb.bak";
 
 #[derive(Debug)]
+pub struct LoadedStore {
+    pub store: ManndStore,
+    pub app: ApplicationState,
+    pub wpa: WpaState,
+}
+
+#[derive(Debug)]
 pub struct ManndStore {
     database: Database,
 }
 
 impl ManndStore {
-    #[instrument(err)]
-    pub fn init() -> Result<Self, ManndError> {
-        let ctx = context();
+    #[instrument(err, skip(ctx))]
+    pub fn open(ctx: &RuntimeContext) -> Result<LoadedStore, ManndError> {
         let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, ctx.uid)?;
         let owner = unsafe { libc::geteuid() };
         let state_dir = storage.ensure_private_subdir("daemon", owner)?;
-        Self::init_in_dir(&state_dir, Some(&storage), owner)
+        Self::open_in_dir(&state_dir, Some(&storage), owner)
     }
 
-    fn init_in_dir(
+    fn open_in_dir(
         state_dir: &SafeDir,
         legacy_dir: Option<&SafeDir>,
         owner: u32,
-    ) -> Result<Self, ManndError> {
+    ) -> Result<LoadedStore, ManndError> {
         let file = match state_dir.open_private_file(DB_FILE_NAME, owner) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -84,29 +68,55 @@ impl ManndStore {
             Err(e) => return Err(e.into()),
         };
 
-        let store = match Self::open_and_validate(file) {
-            Ok(store) => store,
-            Err(e) if is_incompatible_store_error(&e) => {
-                tracing::warn!(
-                    "Incompatible store format in {DB_FILE_NAME}, backing up to {DB_BACKUP_NAME}: {e}"
-                );
-                state_dir.rename_file(DB_FILE_NAME, DB_BACKUP_NAME)?;
-                let fresh = state_dir.create_private_file(DB_FILE_NAME, owner)?;
-                let database = Database::builder().create_with_backend(FileBackend::new(fresh)?)?;
-                Self { database }
-            }
-            Err(e) => return Err(e),
-        };
+        if let Some(loaded) = Self::open_and_read(file)? {
+            return Ok(loaded);
+        }
 
-        Ok(store)
+        tracing::warn!(
+            "Incompatible store format in {DB_FILE_NAME}, backing up to {DB_BACKUP_NAME}"
+        );
+        state_dir.rename_file(DB_FILE_NAME, DB_BACKUP_NAME)?;
+        let fresh = state_dir.create_private_file(DB_FILE_NAME, owner)?;
+        let database = Database::builder().create_with_backend(FileBackend::new(fresh)?)?;
+        Ok(LoadedStore {
+            store: Self { database },
+            app: ApplicationState::default(),
+            wpa: WpaState::default(),
+        })
     }
 
-    fn open_and_validate(file: fs::File) -> Result<Self, ManndError> {
-        let database = Database::builder().create_with_backend(FileBackend::new(file)?)?;
-        let store = Self { database };
-        let _ = store.read_key::<ApplicationState>(APPLICATION_TABLE, APP_STATE_KEY)?;
-        let _ = store.read_key::<WpaState>(APPLICATION_TABLE, WPA_STATE_KEY)?;
-        Ok(store)
+    fn open_and_read(file: fs::File) -> Result<Option<LoadedStore>, ManndError> {
+        let database = match Database::builder().create_with_backend(FileBackend::new(file)?) {
+            Ok(database) => database,
+            Err(e) if is_incompatible_db_error(&e) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+
+        let (app, wpa) = {
+            let read = database.begin_read()?;
+            match open_table_opt(&read, APPLICATION_TABLE)? {
+                None => (ApplicationState::default(), WpaState::default()),
+                Some(table) => {
+                    let app = match read_entry::<ApplicationState>(&table, APP_STATE_KEY) {
+                        Ok(v) => v.unwrap_or_default(),
+                        Err(ManndError::Postcard(_)) => return Ok(None),
+                        Err(e) => return Err(e),
+                    };
+                    let wpa = match read_entry::<WpaState>(&table, WPA_STATE_KEY) {
+                        Ok(v) => v.unwrap_or_default(),
+                        Err(ManndError::Postcard(_)) => return Ok(None),
+                        Err(e) => return Err(e),
+                    };
+                    (app, wpa)
+                }
+            }
+        };
+
+        Ok(Some(LoadedStore {
+            store: Self { database },
+            app,
+            wpa,
+        }))
     }
 
     #[must_use]
@@ -115,14 +125,11 @@ impl ManndStore {
     }
 }
 
-fn is_incompatible_store_error(err: &ManndError) -> bool {
+fn is_incompatible_db_error(err: &redb::DatabaseError) -> bool {
     match err {
-        ManndError::Postcard(_)
-        | ManndError::RedbDatabase(
-            redb::DatabaseError::UpgradeRequired(_)
-            | redb::DatabaseError::Storage(redb::StorageError::Corrupted(_)),
-        ) => true,
-        ManndError::RedbDatabase(redb::DatabaseError::Storage(redb::StorageError::Io(io_err))) => {
+        redb::DatabaseError::UpgradeRequired(_)
+        | redb::DatabaseError::Storage(redb::StorageError::Corrupted(_)) => true,
+        redb::DatabaseError::Storage(redb::StorageError::Io(io_err)) => {
             io_err.kind() == ErrorKind::InvalidData
         }
         _ => false,
@@ -131,12 +138,8 @@ fn is_incompatible_store_error(err: &ManndError) -> bool {
 
 const APPLICATION_TABLE: TableDefinition<String, &[u8]> = TableDefinition::new("app_state_table");
 
-/// All state here is taken from the last
-/// time the app was run
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ApplicationState {
-    pub wg_running: bool,
-    /// Networks that have been connected to
     #[serde(default)]
     pub saved_networks: Vec<NetworkProfile>,
 }
@@ -148,20 +151,10 @@ pub struct WpaState {
     pub active_interface_name: Option<String>,
 }
 
-/// Application State
 impl ManndStore {
-    /// Returns the default app state if the table hasn't been made, or if
-    /// what is stored was written by an incompatible version.
     #[instrument(err, skip(self))]
     pub fn get_app_state(&self) -> Result<ApplicationState, ManndError> {
-        match self.read_key(APPLICATION_TABLE, APP_STATE_KEY) {
-            Ok(state) => Ok(state.unwrap_or_default()),
-            Err(ManndError::Postcard(e)) => {
-                tracing::warn!("Stored app state is unreadable, starting from defaults. {e}");
-                Ok(ApplicationState::default())
-            }
-            Err(e) => Err(e),
-        }
+        self.read_key_or_default(APPLICATION_TABLE, APP_STATE_KEY)
     }
 
     // the state holds saved passphrases, keep it out of the span
@@ -170,33 +163,32 @@ impl ManndStore {
         self.write_key(APPLICATION_TABLE, APP_STATE_KEY, state)
     }
 
+    #[instrument(err, skip(self))]
     pub fn get_wpa_state(&self) -> Result<WpaState, ManndError> {
-        // Fall back to default when the stored binary format doesn't match
-        // (e.g. after a migration that changed WpaState's fields).
-        Ok(self
-            .read_key(APPLICATION_TABLE, WPA_STATE_KEY)
-            .unwrap_or(None)
-            .unwrap_or_default())
+        self.read_key_or_default(APPLICATION_TABLE, WPA_STATE_KEY)
     }
 
+    #[instrument(err, skip(self))]
     pub fn write_wpa_state(&self, state: &WpaState) -> Result<(), ManndError> {
         self.write_key(APPLICATION_TABLE, WPA_STATE_KEY, state)
     }
-}
 
-impl ManndStore {
-    fn read_key<T: for<'de> Deserialize<'de> + Default>(
+    fn read_key_or_default<T: for<'de> Deserialize<'de> + Default>(
         &self,
         table: TableDefinition<'static, String, &[u8]>,
         key: &str,
-    ) -> Result<Option<T>, ManndError> {
+    ) -> Result<T, ManndError> {
         let read = self.database.begin_read()?;
-        let Some(table) = read.open_table_opt(table)? else {
-            return Ok(None);
+        let Some(table) = open_table_opt(&read, table)? else {
+            return Ok(T::default());
         };
-        match table.get(key.to_string())? {
-            Some(data) => Ok(Some(from_bytes(data.value())?)),
-            None => Ok(None),
+        match read_entry(&table, key) {
+            Ok(val) => Ok(val.unwrap_or_default()),
+            Err(ManndError::Postcard(e)) => {
+                tracing::warn!("Stored state for '{key}' is unreadable, using defaults: {e}");
+                Ok(T::default())
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -217,135 +209,24 @@ impl ManndStore {
     }
 }
 
-const WG_TABLE: TableDefinition<String, &[u8]> = TableDefinition::new("wg_table");
-pub const WG_DIR: &str = "/etc/wireguard/";
-
-// since last_used is the first item derive eq to compare by time
-#[derive(Debug, Eq, PartialEq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct WgMeta {
-    // unix timestamp if 0 not used
-    pub last_used: u64,
-    // ISO 3166-1 alpha-2
-    pub country: [u8; 2],
+fn open_table_opt<K: redb::Key + 'static, V: redb::Value + 'static>(
+    read: &ReadTransaction,
+    table: TableDefinition<'_, K, V>,
+) -> Result<Option<ReadOnlyTable<K, V>>, TableError> {
+    match read.open_table(table) {
+        Ok(table) => Ok(Some(table)),
+        Err(TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
-/// Wiregard store
-impl ManndStore {
-    /// Searches `WG_DIR` for .conf file, returning a hashmap of the filename
-    /// and metadata information in the form of `WgMeta`, country field is
-    /// uninitialised
-    #[instrument(err, skip(self))]
-    pub fn write_wg_files(&self) -> Result<(), ManndError> {
-        let mut files: HashMap<String, WgMeta> = HashMap::default();
-        let dir = match fs::read_dir(WG_DIR) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(ManndError::IoError(e)),
-        };
-
-        for entry in dir {
-            let entry = entry?;
-            if entry.path().extension().is_some_and(|ext| ext == "conf") {
-                let meta = fs::metadata(entry.path())?;
-                if !meta.is_file() {
-                    continue;
-                }
-                let filename = entry.file_name().into_string().map_err(|_| {
-                    ManndError::OperationFailed(
-                        "OsString couldn't be converted to string".to_string(),
-                    )
-                })?;
-
-                files.insert(
-                    filename,
-                    WgMeta {
-                        last_used: 0,
-                        country: [0, 0],
-                    },
-                );
-            }
-        }
-
-        let db_data = match self.get_wg_data() {
-            Ok(Some(data)) => Some(data),
-            Ok(None) => None,
-            Err(e) => {
-                return Err(e);
-            }
-        };
-
-        let write = self.database.begin_write()?;
-        {
-            let mut table = write.open_table(WG_TABLE)?;
-            for file in files.keys() {
-                let data = files.get(file).unwrap();
-                let name = file.clone();
-
-                // check against db data to not overwrite
-                // stored country flags
-                if let Some(found_data) = &db_data {
-                    if let Some(stored_data) = found_data.get(&name) {
-                        let meta = WgMeta {
-                            country: stored_data.country,
-                            ..*data
-                        };
-                        let meta_bytes = to_allocvec(&meta)?;
-                        table.insert(file.clone(), meta_bytes.as_slice())?;
-                    } else {
-                        let meta_bytes = to_allocvec(&data)?;
-                        table.insert(file.clone(), meta_bytes.as_slice())?;
-                    }
-                } else {
-                    let meta_bytes = to_allocvec(&data)?;
-                    table.insert(file.clone(), meta_bytes.as_slice())?;
-                }
-            }
-        }
-        write.commit()?;
-        Ok(())
-    }
-
-    #[instrument(err, skip(self))]
-    fn get_wg_data(&self) -> Result<Option<HashMap<String, WgMeta>>, ManndError> {
-        let read = self.database.begin_read()?;
-
-        let Some(table) = read.open_table_opt(WG_TABLE)? else {
-            return Ok(None);
-        };
-
-        let mut data: HashMap<String, WgMeta> =
-            HashMap::with_capacity(usize::try_from(table.len()?)?);
-
-        for item in table.iter()? {
-            let (k, v) = item?;
-            data.insert(k.value(), from_bytes(v.value())?);
-        }
-        Ok(Some(data))
-    }
-
-    #[instrument(err, skip(self))]
-    pub fn ordered_wg_files(&self) -> Result<(Vec<String>, Vec<WgMeta>), ManndError> {
-        let mut names: Vec<String> = vec![];
-        let mut meta: Vec<WgMeta> = vec![];
-
-        let read = self.database.begin_read()?;
-        let table = match read.open_table(WG_TABLE) {
-            Ok(t) => t,
-            Err(TableError::TableDoesNotExist(_)) => return Ok((vec![], vec![])),
-            Err(e) => return Err(ManndError::RedbTable(e)),
-        };
-
-        for item in table.iter()? {
-            let (k, v) = item?;
-            names.push(k.value());
-            meta.push(from_bytes(v.value())?);
-        }
-
-        // sort by filename then use time
-        let mut zipped: Vec<_> = names.into_iter().zip(meta).collect();
-        zipped.sort_by(|(n1, m1), (n2, m2)| n1.cmp(n2).then(m2.cmp(m1)));
-
-        Ok(zipped.into_iter().unzip())
+fn read_entry<T: for<'de> Deserialize<'de>>(
+    table: &ReadOnlyTable<String, &[u8]>,
+    key: &str,
+) -> Result<Option<T>, ManndError> {
+    match table.get(key.to_string())? {
+        Some(data) => Ok(Some(from_bytes(data.value())?)),
+        None => Ok(None),
     }
 }
 
@@ -460,33 +341,10 @@ pub struct NetworkSummary {
     pub freq_mhz: Option<u16>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NetworkOptions {
     pub hidden: bool,
-    pub autoconnect: bool,
-    pub priority: i32,
-    pub bssid_blacklist: Vec<String>,
-    pub mac_randomization: Option<MacRandomization>,
-    pub pmf: Option<PmfMode>,
-    pub sae_pwe: Option<SaePwe>,
     pub pref_ghz: Option<Ghz>,
-    pub wpa_policy_override: Option<WpaNetworkPolicyOverride>,
-}
-
-impl Default for NetworkOptions {
-    fn default() -> Self {
-        Self {
-            hidden: false,
-            autoconnect: true,
-            priority: 0,
-            bssid_blacklist: Vec::new(),
-            mac_randomization: None,
-            pmf: None,
-            sae_pwe: None,
-            pref_ghz: None,
-            wpa_policy_override: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -514,17 +372,6 @@ pub enum Ghz {
     Six,
 }
 
-impl From<u16> for Ghz {
-    fn from(value: u16) -> Self {
-        match value {
-            2000..3000 => Self::Two,
-            5000..5900 => Self::Five,
-            5900..7000 => Self::Six,
-            _ => Self::Two,
-        }
-    }
-}
-
 impl From<Ghz> for &'static str {
     fn from(val: Ghz) -> Self {
         match val {
@@ -535,63 +382,6 @@ impl From<Ghz> for &'static str {
             Ghz::Six => {
                 "5955 5975 5995 6015 6035 6055 6075 6095 6115 6135 6155 6175 6195 6215 6235 6255 6275 6295 6315 6335 6355 6375 6395 6415 6435 6455 6475 6495 6515 6535 6555 6575 6595 6615 6635 6655 6675 6695 6715 6735 6755 6775 6795 6815 6835 6855 6875 6895 6915 6935 6955 6975 6995 7015 7035 7055 7075 7095 7115"
             }
-        }
-    }
-}
-
-#[derive(Builder, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WpaNetworkPolicyOverride {
-    #[builder(default = "vec![]")]
-    pub allow_freq_mhz: Vec<u32>,
-    #[builder(default = "None")]
-    pub band_type: Option<BandType>,
-
-    #[builder(default = "None")]
-    pub pmf: Option<PmfMode>,
-    #[builder(default = "None")]
-    pub sae_pwe: Option<SaePwe>,
-
-    #[builder(default = "None")]
-    pub mac_randomization: Option<MacRandomization>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PmfMode {
-    Disabled, // pmf=0
-    Optional, // pmf=1 (WPA2)
-    Required, // pmf=2 (WPA3)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum SaePwe {
-    HuntAndPeck,   // sae_pwe=0    older
-    HashToElement, // sae_pwe=1
-    Both,          // sae_pwe=2    wpa_supplicant default
-}
-
-pub trait ReadTransactionExt {
-    fn open_table_opt<K, V>(
-        &self,
-        table: TableDefinition<'_, K, V>,
-    ) -> Result<Option<ReadOnlyTable<K, V>>, TableError>
-    where
-        K: redb::Key + 'static,
-        V: redb::Value + 'static;
-}
-
-impl ReadTransactionExt for ReadTransaction {
-    fn open_table_opt<K, V>(
-        &self,
-        table: TableDefinition<'_, K, V>,
-    ) -> Result<Option<ReadOnlyTable<K, V>>, TableError>
-    where
-        K: redb::Key + 'static,
-        V: redb::Value + 'static,
-    {
-        match self.open_table(table) {
-            Ok(table) => Ok(Some(table)),
-            Err(TableError::TableDoesNotExist(_)) => Ok(None),
-            Err(e) => Err(e),
         }
     }
 }
@@ -607,7 +397,7 @@ mod tests {
         let write = database.begin_write().unwrap();
         {
             let mut table = write.open_table(APPLICATION_TABLE).unwrap();
-            // 0xff is not a bool, which is the first field of the state
+            // 0xff 0xff is an unterminated varint for saved_networks length
             table
                 .insert(APP_STATE_KEY.to_string(), [0xff_u8, 0xff].as_slice())
                 .unwrap();
@@ -616,7 +406,6 @@ mod tests {
 
         let state = ManndStore::init_from_db(database).get_app_state().unwrap();
 
-        assert!(!state.wg_running);
         assert!(state.saved_networks.is_empty());
     }
 
@@ -630,7 +419,6 @@ mod tests {
             NetworkOptions::default(),
         );
         let app_state = ApplicationState {
-            wg_running: true,
             saved_networks: vec![profile.clone()],
         };
         let wpa_state = WpaState {
@@ -641,7 +429,6 @@ mod tests {
         store.write_wpa_state(&wpa_state).unwrap();
 
         let loaded_app = store.get_app_state().unwrap();
-        assert!(loaded_app.wg_running);
         assert_eq!(loaded_app.saved_networks.len(), 1);
         assert_eq!(loaded_app.saved_networks[0].id, profile.id);
         assert_eq!(loaded_app.saved_networks[0].options, profile.options);
@@ -673,7 +460,6 @@ mod tests {
         let store = ManndStore::init_from_db(Database::create(file.path()).unwrap());
 
         let app_state = store.get_app_state().unwrap();
-        assert!(!app_state.wg_running);
         assert!(app_state.saved_networks.is_empty());
         assert!(
             store
@@ -709,7 +495,7 @@ mod tests {
             write.commit().unwrap();
         }
 
-        let store = ManndStore::init_in_dir(&state_dir, None, owner).unwrap();
+        let loaded = ManndStore::open_in_dir(&state_dir, None, owner).unwrap();
         assert!(db_path.exists());
         assert!(bak_path.exists());
 
@@ -725,9 +511,15 @@ mod tests {
             [0xff_u8, 0xff].as_slice()
         );
 
-        let app_state = store.get_app_state().unwrap();
-        assert!(!app_state.wg_running);
-        assert!(app_state.saved_networks.is_empty());
+        assert!(loaded.app.saved_networks.is_empty());
+        assert!(
+            loaded
+                .store
+                .get_app_state()
+                .unwrap()
+                .saved_networks
+                .is_empty()
+        );
     }
 
     #[test]
@@ -744,9 +536,17 @@ mod tests {
             io::Write::write_all(&mut file, b"not a valid redb file").unwrap();
         }
 
-        let store = ManndStore::init_in_dir(&state_dir, None, owner).unwrap();
+        let loaded = ManndStore::open_in_dir(&state_dir, None, owner).unwrap();
         assert!(db_path.exists());
         assert_eq!(fs::read(&bak_path).unwrap(), b"not a valid redb file");
-        assert!(store.get_app_state().unwrap().saved_networks.is_empty());
+        assert!(loaded.app.saved_networks.is_empty());
+        assert!(
+            loaded
+                .store
+                .get_app_state()
+                .unwrap()
+                .saved_networks
+                .is_empty()
+        );
     }
 }

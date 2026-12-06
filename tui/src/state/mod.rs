@@ -3,40 +3,35 @@ pub mod prompts;
 pub mod vpn;
 pub mod wifi;
 
-use std::sync::OnceLock;
-use std::{fmt::Debug, usize};
-
 use crossterm::event::Event;
 use mannd::controller::WifiDaemonType;
-use mannd::error::ManndError;
 use mannd::state::messages::{Capability, NetworkAction, WifiAction, WireguardAction};
 
-use crate::app::{AppAction, NetworkContext};
+use crate::app::NetworkContext;
 use crate::keys::{KeyAction, Keymap};
 pub use crate::state::menu::MainMenuSelection;
 pub use crate::state::prompts::{PopupType, PromptState};
 pub use crate::state::vpn::VpnState;
 pub use crate::state::wifi::WifiState;
 
-pub static KEYMAP: OnceLock<Keymap> = OnceLock::new();
-
 #[derive(Debug)]
-pub enum StateResult {
-    Consumed,
-    Command(StateCommand),
-    Commands(Vec<StateCommand>),
+pub enum EventOutcome {
     Ignored,
+    Redraw,
+    Network(NetworkAction),
+    Exit,
 }
 
 #[derive(Debug)]
-pub enum StateCommand {
+pub(crate) enum UiCommand {
+    None,
     Exit,
-    ChangeView(View),
     Back,
-    NetworkAction(NetworkAction),
-    Prompt(PromptState),
+    ChangeView(View),
+    Network(NetworkAction),
+    PushPrompt(PromptState),
+    PushPromptAndSend(PromptState, NetworkAction),
     PopPrompt,
-    ClearPrompts,
 }
 
 pub struct AppContext<'a> {
@@ -46,39 +41,21 @@ pub struct AppContext<'a> {
 }
 
 pub struct UiState {
-    // kbd input block
     pub should_block: bool,
     pub current_view: View,
     pub prompt_stack: Vec<PromptState>,
     pub vpn_cols: usize,
-}
-
-trait Component {
-    fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> StateResult;
+    keymap: Keymap,
 }
 
 impl UiState {
-    pub fn new(caps: Capability) -> Result<Self, ManndError> {
-        let keymap = Keymap::load_keys()?;
-
-        match KEYMAP.set(keymap) {
-            Ok(()) => {}
-            Err(_) => {
-                tracing::warn!("Keymap has already been initialised");
-            }
-        }
-
-        Ok(UiState {
+    pub fn new(caps: &Capability, keymap: Keymap) -> Self {
+        Self {
             should_block: false,
-            current_view: View::main_menu(&caps),
-            prompt_stack: vec![],
+            current_view: View::main_menu(caps),
+            prompt_stack: Vec::new(),
             vpn_cols: 0,
-        })
-    }
-
-    pub fn refresh_view(&mut self, caps: &Capability) {
-        if let View::MainMenu(_) = &self.current_view {
-            self.current_view = View::main_menu(caps);
+            keymap,
         }
     }
 
@@ -87,112 +64,89 @@ impl UiState {
         event: Event,
         ctx: &AppContext,
         caps: &Capability,
-    ) -> Vec<AppAction> {
-        if self.should_block {
-            return vec![];
+    ) -> EventOutcome {
+        if matches!(event, Event::Resize(_, _)) {
+            return EventOutcome::Redraw;
         }
-        let keymap = KEYMAP.get().unwrap();
+        if self.should_block {
+            return EventOutcome::Ignored;
+        }
 
         let key_action = match event {
-            Event::Paste(s) => &KeyAction::Paste(s),
-            Event::Key(key) => match keymap.bindings.get(&key) {
-                Some(key) => key,
-                None => {
-                    if let Some(c) = key.code.as_char() {
-                        &KeyAction::Char(c)
-                    } else {
-                        &KeyAction::None
-                    }
-                }
-            },
-            _ => &KeyAction::None,
+            Event::Paste(s) => KeyAction::Paste(s),
+            Event::Key(key) => self.keymap.resolve(key),
+            _ => return EventOutcome::Ignored,
+        };
+        if key_action == KeyAction::None {
+            return EventOutcome::Ignored;
+        }
+
+        // Active modals consume all input so keys never fall through to the underlying view.
+        let cmd = if let Some(prompt) = self.prompt_stack.last_mut() {
+            if key_action == KeyAction::Escape {
+                UiCommand::PopPrompt
+            } else {
+                prompt.on_key(&key_action, ctx)
+            }
+        } else {
+            self.current_view.on_key(&key_action, ctx)
         };
 
-        if key_action == &KeyAction::Escape && !self.prompt_stack.is_empty() {
-            self.prompt_stack.pop();
-            return vec![];
-        }
-
-        if let Some(prompt) = self.prompt_stack.last_mut() {
-            let res = prompt.on_key(key_action, ctx);
-            let cmds = Self::result_to_commands(res);
-            if !cmds.is_empty() {
-                return self.process_commands(cmds, caps);
-            }
-        }
-
-        let res = self.current_view.on_key(key_action, ctx);
-        let cmds = Self::result_to_commands(res);
-        if !cmds.is_empty() {
-            return self.process_commands(cmds, caps);
-        }
-        vec![]
+        self.apply_command(cmd, caps)
     }
 
-    /// Normalises a `StateResult` into a `Vec<StateCommand>` for dispatch.
-    fn result_to_commands(res: StateResult) -> Vec<StateCommand> {
-        match res {
-            StateResult::Command(cmd) => vec![cmd],
-            StateResult::Commands(cmds) => cmds,
-            _ => vec![],
+    pub(crate) fn push_prompt(&mut self, prompt: PromptState) {
+        if matches!(&prompt, PromptState::Info(info) if info.kind == PopupType::Error) {
+            self.remove_general_prompts();
         }
+        self.prompt_stack.push(prompt);
     }
 
-    pub fn process_commands(
-        &mut self,
-        cmds: impl IntoIterator<Item = StateCommand>,
-        caps: &Capability,
-    ) -> Vec<AppAction> {
-        let mut actions: Vec<AppAction> = vec![];
-        for cmd in cmds {
-            match cmd {
-                StateCommand::Exit => actions.push(AppAction::Exit),
-                StateCommand::ChangeView(view) => {
-                    self.current_view = view;
-                    match self.current_view {
-                        // improves usability by fetching any networks
-                        // that are currently known in connection
-                        View::Wifi(_) => actions.push(AppAction::Network(NetworkAction::Wifi(
-                            WifiAction::GetNetworks,
-                        ))),
-                        View::Vpn(_) => actions.push(AppAction::Network(NetworkAction::Wireguard(
-                            WireguardAction::GetInfo,
-                        ))),
-                        _ => {}
-                    }
-                }
-                StateCommand::Prompt(prompt) => {
-                    if let PromptState::Info(info) = &prompt {
-                        // removes clutter of general messages
-                        // if there is an error
-                        if info.kind == PopupType::Error {
-                            self.remove_general_prompts();
-                        }
-                    }
-                    self.prompt_stack.push(prompt);
-                }
-                StateCommand::Back => {
-                    self.current_view = View::main_menu(caps);
-                }
-                StateCommand::NetworkAction(action) => actions.push(AppAction::Network(action)),
-                StateCommand::PopPrompt => {
-                    if !self.prompt_stack.is_empty() {
-                        self.prompt_stack.pop();
-                    }
-                }
-                StateCommand::ClearPrompts => {
-                    self.prompt_stack.clear();
-                }
-            }
-        }
-        actions
+    pub(crate) fn clear_prompts(&mut self) {
+        self.prompt_stack.clear();
     }
 
-    fn remove_general_prompts(&mut self) {
+    pub(crate) fn remove_general_prompts(&mut self) {
         self.prompt_stack.retain(|prompt| match prompt {
             PromptState::Info(info) => info.kind != PopupType::General,
             _ => true,
         });
+    }
+
+    fn apply_command(&mut self, cmd: UiCommand, caps: &Capability) -> EventOutcome {
+        match cmd {
+            UiCommand::None => EventOutcome::Redraw,
+            UiCommand::Exit => EventOutcome::Exit,
+            UiCommand::Back => {
+                self.current_view = View::main_menu(caps);
+                EventOutcome::Redraw
+            }
+            UiCommand::ChangeView(view) => {
+                self.current_view = view;
+                match self.current_view {
+                    View::Wifi(_) => {
+                        EventOutcome::Network(NetworkAction::Wifi(WifiAction::GetNetworks))
+                    }
+                    View::Vpn(_) => {
+                        EventOutcome::Network(NetworkAction::Wireguard(WireguardAction::GetInfo))
+                    }
+                    View::MainMenu(_) => EventOutcome::Redraw,
+                }
+            }
+            UiCommand::Network(action) => EventOutcome::Network(action),
+            UiCommand::PushPrompt(prompt) => {
+                self.push_prompt(prompt);
+                EventOutcome::Redraw
+            }
+            UiCommand::PushPromptAndSend(prompt, action) => {
+                self.push_prompt(prompt);
+                EventOutcome::Network(action)
+            }
+            UiCommand::PopPrompt => {
+                self.prompt_stack.pop();
+                EventOutcome::Redraw
+            }
+        }
     }
 }
 
@@ -205,125 +159,88 @@ pub enum View {
 
 impl View {
     pub fn main_menu(caps: &Capability) -> Self {
-        let mut options: SelectableList<MainMenuSelection> = SelectableList::new(vec![]);
-        // possibly no interface
+        let mut items = Vec::new();
         if caps.wifi_daemon.is_some() {
-            options.items.push(MainMenuSelection::Wifi);
+            items.push(MainMenuSelection::Wifi);
         }
-
         if caps.wireguard.installed {
-            options.items.push(MainMenuSelection::Vpn);
+            items.push(MainMenuSelection::Vpn);
         }
-
-        options.items.extend([MainMenuSelection::Exit]);
-        Self::MainMenu(options)
+        items.push(MainMenuSelection::Exit);
+        Self::MainMenu(SelectableList::new(items))
     }
-}
 
-impl Component for View {
-    fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> StateResult {
-        if key == &KeyAction::Escape {
+    fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> UiCommand {
+        if *key == KeyAction::Escape {
             return match self {
-                View::MainMenu(_) => StateResult::Command(StateCommand::Exit),
-                _ => StateResult::Command(StateCommand::Back),
+                Self::MainMenu(_) => UiCommand::Exit,
+                Self::Wifi(_) | Self::Vpn(_) => UiCommand::Back,
             };
         }
 
         match self {
-            View::MainMenu(list) => {
-                if list.on_key(key, ctx).is_consumed() {
-                    return StateResult::Consumed;
+            Self::MainMenu(list) => {
+                if !list.on_key(key)
+                    && *key == KeyAction::Enter
+                    && let Some(selection) = list.selected()
+                {
+                    return selection.execute(ctx.wifi_daemon.as_ref());
                 }
-
-                if key == &KeyAction::Enter {
-                    if let Some(selection) = list.selected() {
-                        return selection.execute(ctx.wifi_daemon);
-                    }
-                    return StateResult::Consumed;
-                }
+                UiCommand::None
             }
-            View::Wifi(state) => return state.on_key(key, ctx),
-            View::Vpn(state) => return state.on_key(key, ctx),
+            Self::Wifi(state) => state.on_key(key, ctx),
+            Self::Vpn(state) => state.on_key(key, ctx),
         }
-        StateResult::Ignored
     }
 }
 
-impl StateResult {
-    pub fn is_consumed(&self) -> bool {
-        matches!(self, StateResult::Consumed)
-    }
-}
-
-// Generic data structure used to keep
-// track of menu items
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelectableList<T> {
     pub items: Vec<T>,
-    pub selected_index: usize,
+    pub cursor: Cursor,
 }
 
 impl<T> SelectableList<T> {
-    pub fn new(v: Vec<T>) -> Self {
+    pub fn new(items: Vec<T>) -> Self {
         Self {
-            items: v,
-            selected_index: 0,
+            items,
+            cursor: Cursor::default(),
         }
     }
+
     pub fn selected(&self) -> Option<&T> {
-        self.items.get(self.selected_index)
+        self.items.get(self.cursor.index)
     }
 
-    fn next(&mut self) {
-        if self.items.is_empty() {
-            return;
-        }
-        self.selected_index = { self.selected_index + 1 } % self.items.len();
-    }
-
-    fn prev(&mut self) {
-        if self.items.is_empty() {
-            return;
-        }
-
-        if self.selected_index == 0 {
-            self.selected_index = self.items.len() - 1;
-        } else {
-            self.selected_index -= 1;
-        }
-    }
-}
-
-impl<T> Component for SelectableList<T> {
-    fn on_key(&mut self, key: &KeyAction, _ctx: &AppContext) -> StateResult {
+    pub fn on_key(&mut self, key: &KeyAction) -> bool {
         match key {
             KeyAction::Up => {
-                self.prev();
-                StateResult::Consumed
+                self.cursor.prev(self.items.len());
+                true
             }
             KeyAction::Down => {
-                self.next();
-                StateResult::Consumed
+                self.cursor.next(self.items.len());
+                true
             }
-            _ => StateResult::Ignored,
+            _ => false,
         }
     }
 }
 
-impl<T: PartialEq> SelectableList<T> {
-    pub fn set(&mut self, item: T) {
-        if let Some(index) = self.items.iter().position(|x| *x == item) {
-            self.selected_index = index;
-        }
-    }
-}
-
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub index: usize,
 }
 
 impl Cursor {
+    pub fn clamp(&mut self, len: usize) {
+        if len == 0 {
+            self.index = 0;
+        } else if self.index >= len {
+            self.index = len - 1;
+        }
+    }
+
     pub fn next(&mut self, len: usize) {
         if len > 0 {
             self.index = (self.index + 1) % len;
@@ -337,11 +254,9 @@ impl Cursor {
     }
 
     pub fn forward_clamped(&mut self, step: usize, len: usize) {
-        if len == 0 {
-            return;
+        if len > 0 {
+            self.index = self.index.saturating_add(step).min(len - 1);
         }
-
-        self.index = self.index.saturating_add(step).min(len - 1);
     }
 
     pub fn backward_clamped(&mut self, step: usize) {
@@ -355,47 +270,54 @@ pub struct TextInput {
 }
 
 impl TextInput {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn with_value(value: impl Into<String>) -> Self {
-        Self {
-            value: value.into(),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.value.clear();
-    }
-
-    pub fn push_char(&mut self, c: char) {
-        self.value.push(c);
-    }
-
-    pub fn push_str(&mut self, s: &str) {
-        self.value.push_str(s);
-    }
-
-    pub fn backspace(&mut self) {
-        self.value.pop();
-    }
-
     pub fn handle_key(&mut self, key: &KeyAction) -> bool {
         match key {
             KeyAction::Char(c) => {
-                self.push_char(*c);
+                self.value.push(*c);
                 true
             }
             KeyAction::Paste(s) => {
-                self.push_str(s);
+                self.value.push_str(s);
                 true
             }
             KeyAction::Backspace => {
-                self.backspace();
+                self.value.pop();
                 true
             }
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::prompts::InfoPrompt;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn active_modal_blocks_keys_from_reaching_underlying_view() {
+        let caps = Capability::default();
+        let mut ui = UiState::new(&caps, Keymap::default());
+        ui.push_prompt(PromptState::Info(InfoPrompt::new(
+            "notice".into(),
+            PopupType::General,
+        )));
+
+        let net_ctx = NetworkContext::default();
+        let ctx = AppContext {
+            net_ctx: &net_ctx,
+            wifi_daemon: &caps.wifi_daemon,
+            vpn_cols: 0,
+        };
+
+        // Unhandled key inside InfoPrompt must not move MainMenu or exit.
+        let outcome = ui.handle_event(
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            &ctx,
+            &caps,
+        );
+        assert!(matches!(outcome, EventOutcome::Redraw));
+        assert_eq!(ui.prompt_stack.len(), 1);
     }
 }

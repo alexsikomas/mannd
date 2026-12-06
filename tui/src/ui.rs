@@ -1,240 +1,161 @@
-use mannd::{config::ThemePalette, error::ManndError};
+use mannd::{
+    config::{ThemeConfig, ThemePalette},
+    error::ManndError,
+};
 use ratatui::{
     Frame,
     style::{Color, Modifier, Style},
     text::Line,
     widgets::{Block, BorderType, Borders},
 };
-use std::sync::OnceLock;
-use tracing::instrument;
 
 use crate::{
-    SETTINGS,
+    app::NetworkContext,
     components::{
-        main_menu::MainMenu, password_prompt::PasswordPrompt, popup_prompt::PopupPrompt,
-        wifi_menu::Connection, wireguard_ui::VpnMenu, wpa_interface_ui::WpaInterfaceUi,
+        main_menu, password_prompt, popup_prompt, wifi_menu, wireguard_ui, wpa_interface_ui,
     },
-    state::{AppContext, PromptState, UiState, View},
+    state::{PromptState, UiState, View},
 };
 
-/// Theme global state, used to bypass needing to
-/// send theme data to functions that require instead
-/// if a function needs it they can read it
-pub static THEME: OnceLock<Theme> = OnceLock::new();
-
-pub fn theme() -> &'static Theme {
-    THEME
-        .get()
-        .expect("Theme must be initialised before rendering")
+#[derive(Debug, Clone, Copy)]
+pub struct Theme {
+    pub background: Color,
+    pub foreground: Color,
+    pub muted: Color,
+    pub error: Color,
+    pub warning: Color,
+    pub success: Color,
+    pub info: Color,
+    pub primary: Color,
+    pub secondary: Color,
+    pub tertiary: Color,
+    pub accent: Color,
 }
 
 impl Theme {
-    /// Reads config toml from a predefined location and sets the
-    /// global value of `THEME`
-    #[instrument(err)]
-    pub fn new() -> Result<(), ManndError> {
-        let config = SETTINGS.get().ok_or(ManndError::OperationFailed(
-            "SETTINGS not initialised".into(),
-        ))?;
-        let selected = &config.theme.selected;
-
+    pub fn from_config(config: &ThemeConfig) -> Result<Self, ManndError> {
         let palette = config
-            .theme
             .palettes
-            .get(selected.as_str())
-            .ok_or_else(|| ManndError::SectionNotFound(selected.clone()))?;
-
-        let theme = Theme::try_from(palette)?;
-
-        if THEME.set(theme).is_err() {
-            tracing::info!("Theme has already been initialised");
-        }
-        Ok(())
+            .get(config.selected.as_str())
+            .ok_or_else(|| ManndError::SectionNotFound(config.selected.clone()))?;
+        Self::try_from(palette)
     }
 }
 
 impl TryFrom<&ThemePalette> for Theme {
     type Error = ManndError;
+
     fn try_from(value: &ThemePalette) -> Result<Self, Self::Error> {
-        Ok(Theme {
-            background: ThemeRgb::try_from(value.background.as_str())?,
-            foreground: ThemeRgb::try_from(value.foreground.as_str())?,
-            muted: ThemeRgb::try_from(value.muted.as_str())?,
-            error: ThemeRgb::try_from(value.error.as_str())?,
-            warning: ThemeRgb::try_from(value.warning.as_str())?,
-            success: ThemeRgb::try_from(value.success.as_str())?,
-            info: ThemeRgb::try_from(value.info.as_str())?,
-            primary: ThemeRgb::try_from(value.primary.as_str())?,
-            secondary: ThemeRgb::try_from(value.secondary.as_str())?,
-            tertiary: ThemeRgb::try_from(value.tertiary.as_str())?,
-            accent: ThemeRgb::try_from(value.accent.as_str())?,
+        Ok(Self {
+            background: parse_hex_color(&value.background)?,
+            foreground: parse_hex_color(&value.foreground)?,
+            muted: parse_hex_color(&value.muted)?,
+            error: parse_hex_color(&value.error)?,
+            warning: parse_hex_color(&value.warning)?,
+            success: parse_hex_color(&value.success)?,
+            info: parse_hex_color(&value.info)?,
+            primary: parse_hex_color(&value.primary)?,
+            secondary: parse_hex_color(&value.secondary)?,
+            tertiary: parse_hex_color(&value.tertiary)?,
+            accent: parse_hex_color(&value.accent)?,
         })
     }
 }
 
-pub struct UiContext {}
+fn parse_hex_color(value: &str) -> Result<Color, ManndError> {
+    let invalid =
+        || ManndError::InvalidPropertyFormat(format!("expected #RRGGBB hex colour, got: {value}"));
+    let bytes = value.as_bytes();
+    if bytes.len() != 7 || bytes[0] != b'#' || !value.is_ascii() {
+        return Err(invalid());
+    }
+    let r = u8::from_str_radix(&value[1..3], 16).map_err(|_| invalid())?;
+    let g = u8::from_str_radix(&value[3..5], 16).map_err(|_| invalid())?;
+    let b = u8::from_str_radix(&value[5..7], 16).map_err(|_| invalid())?;
+    Ok(Color::Rgb(r, g, b))
+}
 
-impl UiContext {
-    pub fn render(frame: &mut Frame<'_>, state: &UiState, ctx: &AppContext) {
-        let outer_area = frame.area();
-        let theme = theme();
-
-        let net_ctx = ctx.net_ctx;
-
-        let title_block = Block::new()
-            .border_type(BorderType::Rounded)
-            .borders(Borders::all())
-            .style(
-                Style::new()
-                    .fg(theme.foreground.color())
-                    .bg(theme.background.color()),
-            )
-            .title(
-                Line::from(" mannd ")
-                    .style(
-                        Style::new()
-                            .fg(theme.primary.color())
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .centered(),
-            );
-
-        let inner_area = title_block.inner(outer_area);
-        frame.render_widget(title_block, outer_area);
-        frame.render_widget(
-            Block::new().style(
-                Style::new()
-                    .fg(theme.background.color())
-                    .bg(theme.background.color()),
-            ),
-            inner_area,
+pub fn render(
+    frame: &mut Frame<'_>,
+    state: &UiState,
+    net_ctx: &NetworkContext,
+    theme: &Theme,
+) -> Option<usize> {
+    let outer_area = frame.area();
+    let title_block = Block::new()
+        .border_type(BorderType::Rounded)
+        .borders(Borders::all())
+        .style(Style::new().fg(theme.foreground).bg(theme.background))
+        .title(
+            Line::from(" mannd ")
+                .style(Style::new().fg(theme.primary).add_modifier(Modifier::BOLD))
+                .centered(),
         );
 
-        match &state.current_view {
-            View::MainMenu(list) => {
-                frame.render_widget(MainMenu::new(list), inner_area);
-            }
-            View::Wifi(connection_state) => {
-                frame.render_widget(
-                    Connection::new(&net_ctx.networks, connection_state),
-                    inner_area,
-                );
-            }
-            View::Vpn(vpn_state) => {
-                let vpn_areas = VpnMenu::build_layout_no_render(inner_area);
+    let inner_area = title_block.inner(outer_area);
+    frame.render_widget(title_block, outer_area);
+    frame.render_widget(
+        Block::new().style(Style::new().fg(theme.background).bg(theme.background)),
+        inner_area,
+    );
 
-                let wg_meta = if net_ctx.wg_ctx.active {
-                    Some(net_ctx.wg_ctx.meta.as_slice())
-                } else {
-                    None
-                };
-
-                let vpn_menu = VpnMenu::new(
-                    vpn_state,
-                    &net_ctx.wg_ctx.names,
-                    wg_meta,
-                    ctx.net_ctx.wg_ctx.active,
-                    vpn_areas,
-                );
-                frame.render_widget(vpn_menu, inner_area);
-            }
+    let buf = frame.buffer_mut();
+    let vpn_cols = match &state.current_view {
+        View::MainMenu(list) => {
+            main_menu::render(list, inner_area, buf, theme);
+            None
         }
+        View::Wifi(wifi_state) => {
+            wifi_menu::render(&net_ctx.networks, wifi_state, inner_area, buf, theme);
+            None
+        }
+        View::Vpn(vpn_state) => Some(wireguard_ui::render(
+            vpn_state,
+            &net_ctx.wg_ctx.names,
+            net_ctx.wg_ctx.active,
+            inner_area,
+            buf,
+            theme,
+        )),
+    };
 
-        for prompt in &state.prompt_stack {
-            match prompt {
-                PromptState::Info(info_prompt) => {
-                    frame.render_widget(
-                        PopupPrompt::new(&info_prompt.reason, &info_prompt.kind),
-                        inner_area,
-                    );
-                }
-                PromptState::WpaInterface(wpa_prompt) => {
-                    if let Some(wpa_ifaces) = &net_ctx.wpa_interfaces {
-                        frame
-                            .render_widget(WpaInterfaceUi::new(wpa_prompt, wpa_ifaces), inner_area);
-                    }
-                }
-                PromptState::PskConnect(psk_prompt) => {
-                    frame.render_widget(
-                        PasswordPrompt::new(&psk_prompt.network, psk_prompt),
-                        inner_area,
-                    );
+    for prompt in &state.prompt_stack {
+        match prompt {
+            PromptState::Info(info) => popup_prompt::render(info, inner_area, buf, theme),
+            PromptState::WpaInterface(wpa) => {
+                if let Some(ifaces) = &net_ctx.wpa_interfaces {
+                    wpa_interface_ui::render(wpa, ifaces, inner_area, buf, theme);
                 }
             }
+            PromptState::PskConnect(psk) => password_prompt::render(psk, inner_area, buf, theme),
         }
     }
+
+    vpn_cols
 }
 
-#[derive(Debug)]
-pub struct ThemeRgb {
-    red: u8,
-    green: u8,
-    blue: u8,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(Debug)]
-pub struct Theme {
-    pub background: ThemeRgb,
-    pub foreground: ThemeRgb,
-    pub muted: ThemeRgb,
-    pub error: ThemeRgb,
-    pub warning: ThemeRgb,
-    pub success: ThemeRgb,
-    pub info: ThemeRgb,
-    pub primary: ThemeRgb,
-    pub secondary: ThemeRgb,
-    pub tertiary: ThemeRgb,
-    pub accent: ThemeRgb,
-}
-
-impl<'a> From<&'a ThemeRgb> for Color {
-    fn from(col: &'a ThemeRgb) -> Self {
-        Color::Rgb(col.red, col.green, col.blue)
-    }
-}
-
-/// Turns `&ThemeColor` into a vector of `u8`, if any induvidual
-/// part of the conversion encounters an error it will return 0
-/// for that part.
-// ignore # in theme color
-impl TryFrom<&str> for ThemeRgb {
-    type Error = ManndError;
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        if value.len() != 7 || !value.starts_with('#') {
-            return Err(ManndError::InvalidPropertyFormat(format!(
-                "expected #RRGGBB hex colour, got: {value}"
-            )));
+    #[test]
+    fn hex_color_parser_handles_valid_and_non_ascii_inputs() {
+        assert_eq!(
+            parse_hex_color("#282828").unwrap(),
+            Color::Rgb(0x28, 0x28, 0x28)
+        );
+        assert_eq!(
+            parse_hex_color("#fabd2f").unwrap(),
+            Color::Rgb(0xfa, 0xbd, 0x2f)
+        );
+        for bad in ["", "#12345", "1234567", "#zzzzzz", "#ééé"] {
+            assert!(
+                matches!(
+                    parse_hex_color(bad),
+                    Err(ManndError::InvalidPropertyFormat(_))
+                ),
+                "{bad:?}"
+            );
         }
-        Ok(ThemeRgb {
-            red: u8::from_str_radix(&value[1..=2], 16)?,
-            green: u8::from_str_radix(&value[3..=4], 16)?,
-            blue: u8::from_str_radix(&value[5..=6], 16)?,
-        })
-    }
-}
-
-impl ThemeRgb {
-    /// Tinting and shading alogrithm
-    pub fn shift(&self, percent: i8) -> Color {
-        let percent = f32::from(percent).clamp(-100.0, 100.0) / 100.0;
-
-        let col: [u8; 3] = [self.red, self.green, self.blue];
-        let mut new_col = [0u8; 3];
-
-        for (i, c) in col.iter().enumerate() {
-            let res: u8 = if percent > 0.0 {
-                (f32::from(*c) + (255.0 - f32::from(*c)) * percent).round() as u8
-            } else {
-                (f32::from(*c) * (1.0 + percent)).round() as u8
-            };
-            new_col[i] = res;
-        }
-
-        Color::Rgb(new_col[0], new_col[1], new_col[2])
-    }
-
-    pub fn color(&self) -> Color {
-        let col: Color = self.into();
-        col
     }
 }

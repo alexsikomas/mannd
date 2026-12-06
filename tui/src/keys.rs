@@ -1,11 +1,9 @@
 use std::collections::HashMap;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use mannd::error::ManndError;
 
-use crate::SETTINGS;
-
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub enum KeyAction {
     Up,
     Down,
@@ -19,72 +17,85 @@ pub enum KeyAction {
     None,
 }
 
-impl From<String> for KeyAction {
-    fn from(val: String) -> Self {
-        let res = val.as_str();
-        match res {
-            "up" => KeyAction::Up,
-            "down" => KeyAction::Down,
-            "left" => KeyAction::Left,
-            "right" => KeyAction::Right,
-            "enter" => KeyAction::Enter,
-            "bs" | "backspace" => KeyAction::Backspace,
-            "esc" | "escape" => KeyAction::Escape,
-            _ => KeyAction::None,
+impl KeyAction {
+    fn from_name(name: &str) -> Result<Self, ManndError> {
+        match name {
+            "up" => Ok(Self::Up),
+            "down" => Ok(Self::Down),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            "enter" => Ok(Self::Enter),
+            "bs" | "backspace" => Ok(Self::Backspace),
+            "esc" | "escape" => Ok(Self::Escape),
+            _ => Err(ManndError::InvalidPropertyFormat(format!(
+                "unknown keybind action: '{name}'"
+            ))),
         }
     }
 }
 
+#[derive(Debug, Default)]
 pub struct Keymap {
-    pub bindings: HashMap<KeyEvent, KeyAction>,
+    bindings: HashMap<(KeyCode, KeyModifiers), KeyAction>,
 }
 
 impl Keymap {
-    pub fn load_keys() -> Result<Self, ManndError> {
-        let conf = SETTINGS.get().ok_or(ManndError::OperationFailed(
-            "SETTINGS not initialised".into(),
-        ))?;
-        let mut bindings: HashMap<KeyEvent, KeyAction> = HashMap::default();
-
-        let keys = conf.keybinds.keys();
-        for key in keys {
-            let event = key_str_to_event(key);
-            let action: KeyAction = conf.keybinds.get(key).unwrap().clone().into();
-            bindings.insert(event?, action);
+    pub fn from_config<S: std::hash::BuildHasher>(
+        raw: &HashMap<String, String, S>,
+    ) -> Result<Self, ManndError> {
+        let mut bindings = HashMap::with_capacity(raw.len());
+        for (key, action_name) in raw {
+            let parsed = parse_key(key)?;
+            let action = KeyAction::from_name(action_name)?;
+            bindings.insert(parsed, action);
         }
         Ok(Self { bindings })
     }
+
+    pub fn resolve(&self, key: KeyEvent) -> KeyAction {
+        if key.kind != KeyEventKind::Press {
+            return KeyAction::None;
+        }
+        if let Some(action) = self.bindings.get(&(key.code, key.modifiers)) {
+            return action.clone();
+        }
+        if let KeyCode::Char(c) = key.code
+            && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+        {
+            return KeyAction::Char(c);
+        }
+        KeyAction::None
+    }
 }
 
-/// Follows <https://vimhelp.org/intro.txt.html#key-notation> if
-/// there is a direct match to a keycode, keypad unimplemented
-fn key_str_to_event(key: &str) -> Result<KeyEvent, ManndError> {
-    let Some(key) = key.strip_prefix('<').and_then(|k| k.strip_suffix('>')) else {
-        tracing::error!("Key: {key} is not in the <...> form");
+// Follows https://vimhelp.org/intro.txt.html#key-notation for bracketed keys.
+fn parse_key(key: &str) -> Result<(KeyCode, KeyModifiers), ManndError> {
+    let Some(mut rest) = key.strip_prefix('<').and_then(|k| k.strip_suffix('>')) else {
         return Err(ManndError::InputKey);
     };
-    let mut modifier: KeyModifiers = KeyModifiers::NONE;
 
-    // removes all the modifiers from keys
-    let mut key_to_read: String = String::new();
-    for split in key.split('-') {
-        match split {
-            "S" => modifier.insert(KeyModifiers::SHIFT),
-            "C" => modifier.insert(KeyModifiers::CONTROL),
-            "M" => modifier.insert(KeyModifiers::META),
-            "A" => modifier.insert(KeyModifiers::ALT),
-            "D" => modifier.insert(KeyModifiers::SUPER),
-            _ => {
-                key_to_read = key_to_read + &String::from(split);
-            }
+    let mut modifiers = KeyModifiers::NONE;
+    while let Some((prefix, tail)) = rest.split_once('-') {
+        let flag = match prefix {
+            "S" => KeyModifiers::SHIFT,
+            "C" => KeyModifiers::CONTROL,
+            "M" => KeyModifiers::META,
+            "A" => KeyModifiers::ALT,
+            "D" => KeyModifiers::SUPER,
+            _ => break,
+        };
+        if tail.is_empty() {
+            return Err(ManndError::InputKey);
         }
+        modifiers.insert(flag);
+        rest = tail;
     }
 
-    let key_code = if key_to_read.len() == 1 {
-        // then this is a char
-        KeyCode::Char(key_to_read.chars().next().expect("Unexpected..."))
+    let mut chars = rest.chars();
+    let code = if let (Some(c), None) = (chars.next(), chars.next()) {
+        KeyCode::Char(c)
     } else {
-        match key_to_read.as_str() {
+        match rest {
             "Up" => KeyCode::Up,
             "Down" => KeyCode::Down,
             "Left" => KeyCode::Left,
@@ -99,33 +110,28 @@ fn key_str_to_event(key: &str) -> Result<KeyEvent, ManndError> {
             "Return" | "CR" | "Enter" => KeyCode::Enter,
             "BS" => KeyCode::Backspace,
             "Esc" => KeyCode::Esc,
-            // catch F1..F12 keys
-            k if k.starts_with('F')
-                && k.len() > 1
-                && k[1..].chars().all(|c| c.is_ascii_digit()) =>
-            {
-                let n: u8 = k[1..].parse().map_err(|_| ManndError::InputKey)?;
-                KeyCode::F(n)
-            }
-            _ => {
-                tracing::error!("Key: {key_to_read} does not correspond to a valid keycode");
-                return Err(ManndError::InputKey);
-            }
+            _ => match rest.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()) {
+                Some(n @ 1..=12) => KeyCode::F(n),
+                _ => return Err(ManndError::InputKey),
+            },
         }
     };
 
-    Ok(KeyEvent::new(key_code, modifier))
+    Ok((code, modifiers))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyEventState;
 
     #[test]
     fn keys_outside_angle_brackets_are_rejected() {
-        for key in ["", "<", "a", "Up", "<Up", "é"] {
+        for key in [
+            "", "<>", "<", "a", "Up", "<Up", "é", "<C->", "<X-a>", "<F0>", "<F13>",
+        ] {
             assert!(
-                matches!(key_str_to_event(key), Err(ManndError::InputKey)),
+                matches!(parse_key(key), Err(ManndError::InputKey)),
                 "{key:?}"
             );
         }
@@ -134,12 +140,64 @@ mod tests {
     #[test]
     fn bracketed_keys_are_parsed() {
         assert_eq!(
-            key_str_to_event("<BS>").unwrap(),
-            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+            parse_key("<BS>").unwrap(),
+            (KeyCode::Backspace, KeyModifiers::NONE)
         );
         assert_eq!(
-            key_str_to_event("<C-q>").unwrap(),
-            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)
+            parse_key("<C-q>").unwrap(),
+            (KeyCode::Char('q'), KeyModifiers::CONTROL)
         );
+        assert_eq!(
+            parse_key("<->").unwrap(),
+            (KeyCode::Char('-'), KeyModifiers::NONE)
+        );
+        assert_eq!(
+            parse_key("<C-->").unwrap(),
+            (KeyCode::Char('-'), KeyModifiers::CONTROL)
+        );
+        assert_eq!(
+            parse_key("<é>").unwrap(),
+            (KeyCode::Char('é'), KeyModifiers::NONE)
+        );
+        assert_eq!(
+            parse_key("<F1>").unwrap(),
+            (KeyCode::F(1), KeyModifiers::NONE)
+        );
+        assert_eq!(
+            parse_key("<F12>").unwrap(),
+            (KeyCode::F(12), KeyModifiers::NONE)
+        );
+    }
+
+    #[test]
+    fn unknown_action_is_an_error() {
+        let map = HashMap::from([("<Up>".to_string(), "bogus".to_string())]);
+        assert!(matches!(
+            Keymap::from_config(&map),
+            Err(ManndError::InvalidPropertyFormat(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_filters_release_events_and_modified_char_fallbacks() {
+        let map = HashMap::from([("<CR>".to_string(), "enter".to_string())]);
+        let keymap = Keymap::from_config(&map).unwrap();
+
+        let mut enter_with_caps = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        enter_with_caps.state = KeyEventState::CAPS_LOCK;
+        assert_eq!(keymap.resolve(enter_with_caps), KeyAction::Enter);
+
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert_eq!(keymap.resolve(release), KeyAction::None);
+
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(keymap.resolve(ctrl_c), KeyAction::None);
+
+        let shift_a = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT);
+        assert_eq!(keymap.resolve(shift_a), KeyAction::Char('A'));
     }
 }

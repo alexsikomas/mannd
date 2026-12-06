@@ -84,22 +84,13 @@ fn load_raw_settings(home: &Path, uid: u32) -> Result<String, ManndError> {
         return Ok(DEFAULT_SETTINGS.to_owned());
     };
 
-    match dir.read_to_string("settings.conf", MAX_CONFIG_SIZE) {
-        Ok(raw) => Ok(raw),
-        Err(e) if e.kind() == ErrorKind::NotFound && !running_as_user => {
-            Ok(DEFAULT_SETTINGS.to_owned())
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            match dir.create_user_file("settings.conf", DEFAULT_SETTINGS.as_bytes(), uid) {
-                Ok(()) => Ok(DEFAULT_SETTINGS.to_owned()),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    Ok(dir.read_to_string("settings.conf", MAX_CONFIG_SIZE)?)
-                }
-                Err(e) => Err(e.into()),
-            }
-        }
-        Err(e) => Err(e.into()),
-    }
+    Ok(dir.read_or_create_user_file(
+        "settings.conf",
+        MAX_CONFIG_SIZE,
+        uid,
+        running_as_user,
+        || DEFAULT_SETTINGS.to_owned(),
+    )?)
 }
 
 fn resolve_storage_path(home: &Path, configured: &str) -> Result<PathBuf, ManndError> {

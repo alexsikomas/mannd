@@ -3,126 +3,79 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ManndError {
-    #[error("Netlink Message Error: {0}")]
-    NeliMsg(#[from] neli::err::MsgError),
-    #[error("Netlink Deserialisation Error: {0}")]
-    NeliDe(#[from] neli::err::DeError),
-    #[error("Netlink Serialisation Error: {0}")]
-    NeliSer(#[from] neli::err::SerError),
-    #[error("Netlink Builder Error: {0}")]
-    NeliBuilder(#[from] neli::err::BuilderError),
-    #[error("Netlink Router Error: {0}")]
-    NeliRouter(Box<dyn ThreadSafeError>),
-    #[error("Netlink Socket Error: {0}")]
-    NeliSocket(#[from] neli::err::SocketError),
-    #[error("Rt Builder Error: {0}")]
-    RtBuilder(#[from] neli::rtnl::RtattrBuilderError),
-    #[error("Ifinfomsg error: {0}")]
-    Ifinfomsg(#[from] neli::rtnl::IfinfomsgBuilderError),
-    #[error("Ifaddr error: {0}")]
-    Ifaddrmsgbuilder(#[from] neli::rtnl::IfaddrmsgBuilderError),
-    #[error("nlattrbuilder error: {0}")]
-    Nlmsgbuilder(#[from] neli::genl::NlattrBuilderError),
-    #[error("AttrType Builder Error: {0}")]
-    AttrTypeBuilder(#[from] neli::genl::AttrTypeBuilderError),
-    #[error("Rtm Builder Error: {0}")]
-    RtmMsgBuilder(#[from] neli::rtnl::RtmsgBuilderError),
-    #[error("Fibmsg Builder Error: {0}")]
-    FibmsgBuilder(#[from] neli::rtnl::FibmsgBuilderError),
-    #[error("Nlmsg Builder Error: {0}")]
-    NlmsgBuilder(#[from] neli::nl::NlmsghdrBuilderError),
-    #[error("Genlmsg Builder Error: {0}")]
-    GenlmsgBuilder(#[from] neli::genl::GenlmsghdrBuilderError),
-
-    #[error("Network could not be found!")]
-    NetworkNotFound,
-    #[error("Connection failed: {0}")]
-    ConnectionFailed(String),
-    #[error("Operation failed: {0}")]
-    OperationFailed(String),
-    #[error("Following text is in an invalid format {0}")]
-    InvalidPropertyFormat(String),
-    #[error("Adapter not found: {0}")]
-    AdapterNotFound(String),
-    #[error("Device not found: {0}")]
-    DeviceNotFound(String),
-    #[error("Security type is invalid!")]
-    InvalidSecurityType,
-    #[error("Security type '{0}' is not supported")]
-    UnsupportedSecurity(crate::store::SecurityKind),
-
-    #[error("File not found: {0}")]
-    FileNotFound(String),
-    #[error("Section: {0} not found in configuration file!")]
-    SectionNotFound(String),
-    #[error("Property {0} not found in configuration file!")]
-    PropertyNotFound(String),
-
-    // io errors
-    #[error("IO Error: {0}")]
-    IoError(#[from] std::io::Error),
-
-    // zbus errors
-    #[error("Zbus Error: {0}")]
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("D-Bus error: {0}")]
     Zbus(#[from] zbus::Error),
-    #[error("Freedesktop Error from Zbus: {0}")]
-    ZbusFreedesktop(#[from] zbus::fdo::Error),
-
-    #[error("Error while building wpa policy override struct: {0}")]
-    WpaNetworkPolicyOverrideBuilder(#[from] crate::store::WpaNetworkPolicyOverrideBuilderError),
-    #[error("Invalid password length")]
-    PasswordLength,
-    #[error("Connection timeout")]
-    Timeout,
-
-    #[error("Database error occurred: {0}")]
-    RedbDatabase(#[from] redb::DatabaseError),
-    #[error("Database transaction error occurred: {0}")]
-    RedbTransaction(#[from] redb::TransactionError),
-    #[error("Database commit error occurred: {0}")]
-    RedbCommit(#[from] redb::CommitError),
-    #[error("Database table error occurred: {0}")]
-    RedbTable(#[from] redb::TableError),
-    #[error("Database storage error occurred: {0}")]
-    RedbStorage(#[from] redb::StorageError),
-
-    #[error("Wireguard accessed while not initialised")]
-    WgAccess,
-    #[error("No ips found in wireguard file")]
-    WgIps,
-    #[error("Ip address found is not valid")]
-    StrToIp,
-
-    #[error("Postcard error occurred")]
+    #[error("Netlink error: {0}")]
+    Netlink(String),
+    #[error("Store error: {0}")]
+    Store(String),
+    #[error("Postcard error: {0}")]
     Postcard(#[from] postcard::Error),
-    #[error("Not running as root!")]
+
+    #[error("Not running as root")]
     NotRoot,
     #[error("mannd daemon already running")]
     AlreadyRunning,
-    #[error("Cannot write to socket")]
-    SocketWrite,
-
-    #[error("Cannot parse to int")]
-    ParseInt(#[from] std::num::ParseIntError),
-    #[error("Serde issue deserialising: {0}")]
-    SerdeDe(#[from] serde::de::value::Error),
-    #[error("Issue with int conversion")]
-    TryFromIntErr(#[from] std::num::TryFromIntError),
-    #[error("Time error")]
-    SystemTime(#[from] std::time::SystemTimeError),
-
-    #[error("wpa_supplicant has no interfaces")]
-    WpaNoInterfaces,
-    #[error("Could not remove wpa interface as it could not be found.")]
-    WpaRemoveNotFound,
-
+    #[error("Connection timeout")]
+    Timeout,
+    #[error("Invalid password length")]
+    PasswordLength,
+    #[error("Security type '{0}' is not supported")]
+    UnsupportedSecurity(crate::store::SecurityKind),
+    #[error("Network not found")]
+    NetworkNotFound,
+    #[error("No Wi-Fi daemon connected")]
+    NoWifiDaemon,
+    #[error("Connection failed: {0}")]
+    ConnectionFailed(String),
+    #[error("Invalid format: {0}")]
+    InvalidPropertyFormat(String),
+    #[error("Operation failed: {0}")]
+    OperationFailed(String),
+    #[error("Section not found: {0}")]
+    SectionNotFound(String),
+    #[error("Property not found: {0}")]
+    PropertyNotFound(String),
+    #[error("No IPs found in WireGuard config")]
+    WgIps,
     #[error("Malformed keybind")]
     InputKey,
-    #[error("Home has already been initialised")]
-    HomeInitialised,
-    #[error("UID without a home")]
-    UidHome,
 }
+
+macro_rules! impl_from_string {
+    ($variant:ident: $($ty:ty),+ $(,)?) => {
+        $(
+            impl From<$ty> for ManndError {
+                fn from(err: $ty) -> Self {
+                    Self::$variant(err.to_string())
+                }
+            }
+        )+
+    };
+}
+
+impl_from_string!(
+    Netlink:
+        neli::err::MsgError,
+        neli::err::DeError,
+        neli::err::SerError,
+        neli::rtnl::RtattrBuilderError,
+        neli::rtnl::IfinfomsgBuilderError,
+        neli::rtnl::IfaddrmsgBuilderError,
+        neli::rtnl::RtmsgBuilderError,
+        neli::rtnl::FibmsgBuilderError,
+);
+
+impl_from_string!(
+    Store:
+        redb::DatabaseError,
+        redb::TransactionError,
+        redb::CommitError,
+        redb::TableError,
+        redb::StorageError,
+);
 
 impl<T, P> From<neli::err::RouterError<T, P>> for ManndError
 where
@@ -130,14 +83,12 @@ where
     P: Debug + Send + Sync + 'static,
 {
     fn from(err: neli::err::RouterError<T, P>) -> Self {
-        Self::NeliRouter(Box::new(err))
+        Self::Netlink(format!("{err:?}"))
     }
 }
 
-pub trait NeliError {
-    fn to_wifi_error(&self, msg: &str) -> ManndError;
+impl From<zbus::fdo::Error> for ManndError {
+    fn from(err: zbus::fdo::Error) -> Self {
+        Self::Zbus(err.into())
+    }
 }
-
-pub trait ThreadSafeError: std::error::Error + Send + Sync + 'static {}
-
-impl<T> ThreadSafeError for T where T: std::error::Error + Send + Sync + 'static {}

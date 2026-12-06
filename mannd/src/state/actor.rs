@@ -1,93 +1,113 @@
-use std::process::Command;
+use std::{collections::HashMap, future::pending, path::Path, process::Command};
 
+use futures::StreamExt;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{info, instrument};
-use zbus::Message;
+use zbus::{Message, OwnedVariant, proxy::SignalStream};
 
 use crate::{
-    controller::{Controller, WifiDaemonType, WirelessAdapter},
+    controller::{Controller, WifiDaemonType},
     error::ManndError,
-    state::{
-        messages::{
-            Capability, Failure, NetworkAction, NetworkState, Process, Started, Success,
-            WifiAction, WireguardAction, WireguardCapability, WpaAction,
-        },
-        signals::SignalManager,
+    state::messages::{
+        Capability, NetworkAction, NetworkState, Process, WifiAction, WireguardAction,
+        WireguardCapability, WpaAction,
     },
-    with_state,
+    store::LoadedStore,
+    wireguard::{WG_DIR, wg_ini::list_wg_profiles},
+    wireless::wifi_config::WifiConfig,
 };
 
-/// Lives for as long as the daemon does, whichever client is connected
 #[derive(Debug)]
 pub struct NetworkActor {
-    pub controller: Controller,
-    pub signal_manager: SignalManager<'static>,
+    controller: Controller,
+    scan_signal: Option<SignalStream<'static>>,
 }
 
 impl NetworkActor {
-    #[instrument(err)]
-    pub async fn new() -> Result<Self, ManndError> {
-        let mut controller = Controller::new().await?;
-        if with_state(|state| state.app.wg_running).unwrap_or(false) {
-            let _ = controller.start_wireguard().await;
-        }
-
+    #[instrument(err, skip(loaded, wifi_config))]
+    pub async fn new(loaded: LoadedStore, wifi_config: WifiConfig) -> Result<Self, ManndError> {
+        let mut controller = Controller::new(loaded, wifi_config).await?;
         controller.connect_wifi_adapter().await;
         Ok(Self {
             controller,
-            signal_manager: SignalManager::new(),
+            scan_signal: None,
         })
     }
 
-    /// Runs `action`, returning the states the client should be told about.
-    ///
-    /// Actions carry passphrases, so no argument may be recorded in the span.
+    pub async fn run(
+        mut self,
+        mut actions: mpsc::Receiver<NetworkAction>,
+        states: mpsc::Sender<NetworkState>,
+        mut shutdown: oneshot::Receiver<()>,
+    ) {
+        loop {
+            tokio::select! {
+                // top to bottom priority
+                biased;
+                _ = &mut shutdown => break,
+                action = actions.recv() => {
+                    let Some(action) = action else { break; };
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break,
+                        () = self.handle_action(action, &states) => {}
+                    }
+                }
+                signal = next_scan_signal(&mut self.scan_signal) => {
+                    if let Some(msg) = signal {
+                        if self.is_scan_done(&msg) {
+                            self.scan_signal = None;
+                            tokio::select! {
+                                biased;
+                                _ = &mut shutdown => break,
+                                () = self.handle_wifi_action(&WifiAction::GetNetworks, &states) => {}
+                            }
+                        }
+                    } else {
+                        self.scan_signal = None;
+                        send_failed(&states, Process::WifiScan, "Wi-Fi scan signal stream closed").await;
+                    }
+                }
+            }
+        }
+
+        self.controller.exit().await;
+    }
+
+    // Actions carry passphrases, so no argument may be recorded in the span.
     #[instrument(skip_all)]
     pub async fn handle_action(
         &mut self,
         action: NetworkAction,
-    ) -> Result<Vec<NetworkState>, ManndError> {
-        let mut state_send: Vec<NetworkState> = vec![];
-
+        states: &mpsc::Sender<NetworkState>,
+    ) {
         match action {
             NetworkAction::GetCapabilities => {
-                let wifi_daemon = self.controller.get_wifi_daemon_type();
-                let networkd_active = self.controller.networkd_status().await;
-                let wg_installed = Command::new("wg")
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|_| true);
-
-                // TODO: check state
+                // Retry adapter detection in case mannd started before iwd/wpa_supplicant.
+                if self.controller.get_wifi_daemon_type().is_none() {
+                    self.controller.connect_wifi_adapter().await;
+                }
                 let caps = Capability {
-                    wifi_daemon,
-                    networkd_active,
+                    wifi_daemon: self.controller.get_wifi_daemon_type(),
+                    networkd_active: self.controller.networkd_status().await,
                     wireguard: WireguardCapability {
-                        installed: wg_installed,
+                        installed: Command::new("wg")
+                            .arg("--version")
+                            .output()
+                            .is_ok_and(|o| o.status.success()),
                     },
                 };
-                state_send.push(NetworkState::SetCapabilities(caps));
+                let _ = states.send(NetworkState::SetCapabilities(caps)).await;
             }
             NetworkAction::Wifi(wifi_action) => {
-                self.handle_wifi_action(&wifi_action, &mut state_send)
-                    .await?;
+                self.handle_wifi_action(&wifi_action, states).await;
             }
             NetworkAction::Wireguard(wg_action) => {
-                self.handle_wireguard_action(&wg_action, &mut state_send)
-                    .await?;
+                self.handle_wireguard_action(&wg_action, states).await;
             }
             NetworkAction::Wpa(wpa_action) => {
-                self.handle_wpa_action(&wpa_action, &mut state_send).await;
+                self.handle_wpa_action(&wpa_action, states).await;
             }
-        }
-
-        Ok(state_send)
-    }
-
-    /// Turns a D-Bus signal into the action that should follow it, if any
-    pub fn handle_signal(&mut self, msg: (usize, Message)) -> Option<NetworkAction> {
-        match self.controller.get_wifi_daemon_type()? {
-            WifiDaemonType::Iwd => self.signal_manager.process_iwd_msg(msg),
-            WifiDaemonType::Wpa => self.signal_manager.process_wpa_msg(msg),
         }
     }
 
@@ -95,171 +115,195 @@ impl NetworkActor {
     async fn handle_wifi_action(
         &mut self,
         action: &WifiAction,
-        state_send: &mut Vec<NetworkState>,
-    ) -> Result<(), ManndError> {
+        states: &mpsc::Sender<NetworkState>,
+    ) {
         match action {
             WifiAction::Scan => {
-                state_send.push(NetworkState::Start(Started(Process::WifiScan)));
-
+                let _ = states.send(NetworkState::Started(Process::WifiScan)).await;
                 match self.controller.scan().await {
-                    // the signal tells us when the results are ready
-                    Ok(Some(scan_done)) => {
-                        self.signal_manager.set_scan(scan_done);
-                    }
-                    Ok(None) => info!("[Wi-Fi]: A scan is already running"),
+                    Ok(stream) => self.scan_signal = Some(stream),
                     Err(e) => {
-                        tracing::error!("[Wi-Fi]: Scan failed. {e}");
-                        state_send.push(NetworkState::Failed(Failure::new(
-                            Process::WifiScan,
-                            e.to_string(),
-                        )));
+                        tracing::error!("[Wi-Fi]: Scan failed: {e}");
+                        send_failed(states, Process::WifiScan, e).await;
                     }
                 }
             }
-            // get networks and send them to the TUI
             WifiAction::GetNetworks => match self.controller.get_networks().await {
                 Ok(aps) => {
-                    state_send.push(NetworkState::SetNetworks(aps));
-                    state_send.push(NetworkState::Success(Success::Generic));
+                    let _ = states.send(NetworkState::SetNetworks(aps)).await;
                 }
                 Err(e) => {
-                    tracing::error!("[Wi-Fi]: Failed to get networks. {e}");
-                    state_send.push(NetworkState::Failed(Failure::new(
-                        Process::WifiScan,
-                        e.to_string(),
-                    )));
+                    tracing::error!("[Wi-Fi]: Failed to get networks: {e}");
+                    send_failed(states, Process::WifiScan, e).await;
                 }
             },
-            WifiAction::Connect(profile) => match self.controller.connect_network(profile).await {
-                Ok(()) => {
-                    info!("Connection to network was successful");
-                    state_send.push(NetworkState::Success(Success::Connected(
-                        profile.id.clone(),
-                    )));
+            WifiAction::Connect(profile) => {
+                let _ = states
+                    .send(NetworkState::Started(Process::WifiConnect))
+                    .await;
+                match self.controller.connect_network(profile).await {
+                    Ok(()) => {
+                        info!("Connection to network was successful");
+                        let _ = states
+                            .send(NetworkState::Connected(profile.id.clone()))
+                            .await;
+                    }
+                    Err(e) => {
+                        tracing::error!(ssid = %profile.id.ssid, "[Wi-Fi]: Connection failed: {e}");
+                        send_failed(states, Process::WifiConnect, e).await;
+                    }
                 }
-                Err(e) => {
-                    tracing::error!(ssid = %profile.id.ssid, "[Wi-Fi]: Connection to network was not successful. {e}");
-                    state_send.push(NetworkState::Failed(Failure::new(
-                        Process::WifiConnect,
-                        e.to_string(),
-                    )));
+            }
+            WifiAction::ConnectKnown(id) => {
+                let _ = states
+                    .send(NetworkState::Started(Process::WifiConnect))
+                    .await;
+                match self.controller.connect_known(id).await {
+                    Ok(()) => {
+                        let _ = states.send(NetworkState::Connected(id.clone())).await;
+                    }
+                    Err(e) => {
+                        tracing::warn!(ssid = %id.ssid, "[Wi-Fi]: Known connect failed: {e}");
+                        send_failed(states, Process::WifiConnect, e).await;
+                    }
                 }
-            },
-            WifiAction::ConnectKnown(id) => match self.controller.connect_known(id).await {
-                Ok(()) => {
-                    state_send.push(NetworkState::Success(Success::Connected(id.clone())));
-                }
-                Err(e) => {
-                    tracing::warn!(ssid = %id.ssid, "[Wi-Fi]: Could not connect to a known network. Error: {e}");
-                    state_send.push(NetworkState::Failed(Failure::new(
-                        Process::WifiConnect,
-                        e.to_string(),
-                    )));
-                }
-            },
+            }
             WifiAction::Disconnect => match self.controller.disconnect_network().await {
                 Ok(()) => {
                     info!("[Wi-Fi]: Disconnected from active network");
-                    state_send.push(NetworkState::Success(Success::Disconnected));
+                    let _ = states.send(NetworkState::Disconnected).await;
                 }
                 Err(e) => {
-                    tracing::error!("[Wi-Fi]: Disconnect failed. {e}");
-                    state_send.push(NetworkState::Failed(Failure::new(
-                        Process::Generic,
-                        e.to_string(),
-                    )));
+                    tracing::error!("[Wi-Fi]: Disconnect failed: {e}");
+                    send_failed(states, Process::Generic, e).await;
                 }
             },
             WifiAction::Forget(id) => match self.controller.remove_network(id).await {
                 Ok(()) => {
                     info!("[Wi-Fi]: Network {} forgotten", id.ssid);
-                    state_send.push(NetworkState::Success(Success::ForgotNetwork(id.clone())));
+                    let _ = states.send(NetworkState::ForgotNetwork(id.clone())).await;
                 }
                 Err(e) => {
                     tracing::error!(ssid = %id.ssid, "[Wi-Fi]: Failed to forget network: {e}");
-                    state_send.push(NetworkState::Failed(Failure::new(
-                        Process::Generic,
-                        e.to_string(),
-                    )));
+                    send_failed(states, Process::Generic, e).await;
                 }
             },
         }
-
-        Ok(())
     }
 
-    /// Gets wireguard info no matter the `WireguardAction` to simplify logic and remove
-    /// repititions
     #[instrument(skip_all)]
     async fn handle_wireguard_action(
         &mut self,
         action: &WireguardAction,
-        state_send: &mut Vec<NetworkState>,
-    ) -> Result<(), ManndError> {
-        match action {
-            WireguardAction::GetInfo => {
-                // the exact GetInfo procedure is done at the end
-            }
-            WireguardAction::Connect(file) => {
-                match self.controller.connect_wireguard_conf(file).await {
-                    Ok(_res) => {
-                        info!("[Wireguard]: Successfully connection to a configuration.");
-                    }
-                    Err(e) => {
-                        tracing::error!(file = %file.display(), "[Wireguard]: Connection failed {e}");
-                        return Err(e);
-                    }
-                }
-            }
-            WireguardAction::Toggle => {
-                if self.controller.is_wireguard_connected() {
-                    if matches!(self.controller.remove_wireguard_iface().await, Ok(())) {}
-                } else if matches!(self.controller.start_wireguard().await, Ok(())) {
-                }
-            }
+        states: &mpsc::Sender<NetworkState>,
+    ) {
+        let op = match action {
+            WireguardAction::GetInfo => Ok(()),
+            WireguardAction::Connect(file) => self.controller.connect_wireguard_conf(file).await,
+            WireguardAction::Disconnect => self.controller.disconnect_wireguard().await,
+        };
+        if let Err(e) = op {
+            tracing::error!(?action, "[Wireguard]: Action failed: {e}");
+            send_failed(states, Process::Generic, e).await;
         }
 
-        if let Ok((names, meta)) = self.controller.update_wireguard_state() {
-            let active = self.controller.is_wireguard_connected();
-            state_send.push(NetworkState::SetWireguardInfo {
-                names,
-                meta,
-                active,
-            });
+        match list_wg_profiles(Path::new(WG_DIR)) {
+            Ok(names) => {
+                let active = self.controller.is_wireguard_connected();
+                let _ = states
+                    .send(NetworkState::SetWireguardInfo { names, active })
+                    .await;
+            }
+            Err(e) => {
+                tracing::error!("[Wireguard]: Failed to list profiles: {e}");
+                send_failed(states, Process::Generic, e).await;
+            }
         }
-
-        Ok(())
     }
 
-    /// Runs the operation, then reports the interfaces as they now stand
     #[instrument(skip_all)]
-    async fn handle_wpa_action(&mut self, action: &WpaAction, state_send: &mut Vec<NetworkState>) {
-        let Some(WirelessAdapter::Wpa(wpa)) = self.controller.wifi.as_mut() else {
-            return;
-        };
+    async fn handle_wpa_action(&mut self, action: &WpaAction, states: &mpsc::Sender<NetworkState>) {
+        if matches!(
+            action,
+            WpaAction::CreateInterface(_) | WpaAction::RemoveInterface(_)
+        ) {
+            self.scan_signal = None;
+        }
 
         let res = match action {
             WpaAction::GetInterfaces => Ok(()),
-            WpaAction::CreateInterface(ifname) => wpa.create_interface(ifname).await,
-            WpaAction::RemoveInterface(ifname) => wpa.remove_interface(ifname).await,
+            WpaAction::CreateInterface(ifname) => {
+                self.controller.wpa_create_interface(ifname).await
+            }
+            WpaAction::RemoveInterface(ifname) => {
+                self.controller.wpa_remove_interface(ifname).await
+            }
         };
         if let Err(e) = res {
-            tracing::error!(?action, "[WPA]: Action failed. {e}");
-            state_send.push(NetworkState::Failed(Failure::new(
-                Process::Generic,
-                e.to_string(),
-            )));
+            tracing::error!(?action, "[WPA]: Action failed: {e}");
+            send_failed(states, Process::Generic, e).await;
         }
 
-        match wpa.get_interfaces().await {
-            Ok(interfaces) => state_send.push(NetworkState::SetWpaInterfaces(interfaces)),
-            Err(e) => {
-                tracing::error!("[WPA]: Failed to get interfaces. {e}");
-                state_send.push(NetworkState::Failed(Failure::new(
+        if self.controller.get_wifi_daemon_type() != Some(WifiDaemonType::Wpa) {
+            if matches!(action, WpaAction::GetInterfaces) {
+                send_failed(
+                    states,
                     Process::Generic,
-                    e.to_string(),
-                )));
+                    "WPA interface actions require wpa_supplicant",
+                )
+                .await;
+            }
+            return;
+        }
+
+        match self.controller.wpa_interfaces().await {
+            Ok(interfaces) => {
+                let _ = states
+                    .send(NetworkState::SetWpaInterfaces(interfaces))
+                    .await;
+            }
+            Err(e) => {
+                tracing::error!("[WPA]: Failed to get interfaces: {e}");
+                send_failed(states, Process::Generic, e).await;
             }
         }
+    }
+
+    fn is_scan_done(&self, msg: &Message) -> bool {
+        match self.controller.get_wifi_daemon_type() {
+            Some(WifiDaemonType::Iwd) => {
+                let Ok((iface, changed, _)) =
+                    msg.body()
+                        .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
+                else {
+                    return false;
+                };
+                iface == "net.connman.iwd.Station"
+                    && changed
+                        .get("Scanning")
+                        .is_some_and(|v| v.downcast_ref::<bool>().ok() == Some(false))
+            }
+            Some(WifiDaemonType::Wpa) => msg
+                .header()
+                .member()
+                .is_some_and(|m| m.as_str() == "ScanDone"),
+            None => false,
+        }
+    }
+}
+
+async fn send_failed(states: &mpsc::Sender<NetworkState>, process: Process, reason: impl ToString) {
+    let _ = states
+        .send(NetworkState::Failed {
+            process,
+            reason: reason.to_string(),
+        })
+        .await;
+}
+
+async fn next_scan_signal(stream: &mut Option<SignalStream<'static>>) -> Option<Message> {
+    match stream {
+        Some(s) => s.next().await,
+        None => pending().await,
     }
 }
