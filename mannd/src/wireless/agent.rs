@@ -44,7 +44,7 @@ impl IwdAgent {
 
 // [docs](https://kernel.googlesource.com/pub/scm/network/wireless/iwd/+/master/doc/agent-api.txt)
 #[interface(name = "net.connman.iwd.Agent")]
-#[allow(non_snake_case, clippy::unused_self)]
+#[allow(non_snake_case, clippy::unused_self, clippy::needless_pass_by_value)]
 impl IwdAgent {
     fn release(&self) {
         info!("Release");

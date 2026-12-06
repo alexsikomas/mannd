@@ -42,6 +42,7 @@ impl NetworkActor {
     ) {
         loop {
             tokio::select! {
+                // top to bottom priority
                 biased;
                 _ = &mut shutdown => break,
                 action = actions.recv() => {

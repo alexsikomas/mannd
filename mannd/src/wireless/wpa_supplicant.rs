@@ -559,11 +559,8 @@ impl WpaSupplicant {
             return SecurityKind::Unsupported;
         }
 
-        let has = |needle: &str| {
-            tokens
-                .iter()
-                .any(|k| k.to_ascii_lowercase().contains(needle))
-        };
+        let lower: Vec<String> = tokens.iter().map(|k| k.to_ascii_lowercase()).collect();
+        let has = |needle: &str| lower.iter().any(|k| k.contains(needle));
 
         let sae = has("sae");
         let psk = has("psk");

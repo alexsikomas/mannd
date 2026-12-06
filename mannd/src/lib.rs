@@ -78,6 +78,8 @@ impl RuntimeContext {
     }
 }
 
+/// Does not rely on user $HOME or any user supplied path, verfies directly
+/// by querying the libc database for the given uid.
 fn uid_to_home(uid: u32) -> Result<PathBuf, ManndError> {
     let mut buf_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
         n if n > 0 => usize::try_from(n).unwrap_or(1024),

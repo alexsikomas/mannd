@@ -7,7 +7,7 @@ use mannd::{
     wireless::{common::NetworkFlags, wpa_supplicant::WpaInterface},
 };
 use postcard::{from_bytes, to_allocvec};
-use ratatui::{DefaultTerminal, layout::Rect};
+use ratatui::DefaultTerminal;
 use tokio::net::UnixStream;
 use tokio_util::{
     bytes::Bytes,
@@ -16,10 +16,9 @@ use tokio_util::{
 use tracing::instrument;
 
 use crate::{
-    components::{layout::get_inner_area, wireguard_ui::VpnMenu},
     keys::Keymap,
     state::{AppContext, EventOutcome, PopupType, PromptState, UiState, View, prompts::InfoPrompt},
-    ui::UiContext,
+    ui::{self, Theme},
 };
 
 pub type Backend = Framed<UnixStream, LengthDelimitedCodec>;
@@ -27,6 +26,7 @@ pub type Backend = Framed<UnixStream, LengthDelimitedCodec>;
 pub struct App {
     backend: Backend,
     caps: Capability,
+    theme: Theme,
     keymap: Option<Keymap>,
 }
 
@@ -49,10 +49,11 @@ impl AppState {
 }
 
 impl App {
-    pub const fn new(backend: Backend, caps: Capability, keymap: Keymap) -> Self {
+    pub const fn new(backend: Backend, caps: Capability, theme: Theme, keymap: Keymap) -> Self {
         Self {
             backend,
             caps,
+            theme,
             keymap: Some(keymap),
         }
     }
@@ -77,17 +78,13 @@ impl App {
 
         while !state.should_quit {
             if state.redraw {
-                if let View::Vpn(_) = &ui.current_view {
-                    let terminal_area = Rect::from(terminal.size()?);
-                    let inner_area = get_inner_area(terminal_area);
-                    ui.vpn_cols = VpnMenu::build_layout_no_render(inner_area).cols;
+                let mut vpn_cols = None;
+                let _ = terminal.draw(|f| {
+                    vpn_cols = ui::render(f, &ui, &state.net_ctx, &self.theme);
+                });
+                if let Some(cols) = vpn_cols {
+                    ui.vpn_cols = cols;
                 }
-                let context = AppContext {
-                    net_ctx: &state.net_ctx,
-                    wifi_daemon: &state.caps.wifi_daemon,
-                    vpn_cols: ui.vpn_cols,
-                };
-                let _ = terminal.draw(|f| UiContext::render(f, &ui, &context));
                 state.redraw = false;
             }
 

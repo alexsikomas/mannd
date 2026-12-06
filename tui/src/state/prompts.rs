@@ -22,7 +22,7 @@ impl PromptState {
     pub(crate) fn on_key(&mut self, key: &KeyAction, ctx: &AppContext) -> UiCommand {
         match self {
             Self::PskConnect(prompt) => prompt.on_key(key),
-            Self::Info(prompt) => prompt.on_key(key),
+            Self::Info(_) => InfoPrompt::on_key(key),
             Self::WpaInterface(prompt) => prompt.on_key(key, ctx),
         }
     }
@@ -129,7 +129,7 @@ impl InfoPrompt {
         Self { reason, kind }
     }
 
-    fn on_key(&self, key: &KeyAction) -> UiCommand {
+    fn on_key(key: &KeyAction) -> UiCommand {
         match key {
             KeyAction::Enter | KeyAction::Backspace => UiCommand::PopPrompt,
             _ => UiCommand::None,

@@ -170,7 +170,8 @@ impl SafeDir {
         contents: &[u8],
         owner: u32,
     ) -> io::Result<()> {
-        if unsafe { libc::geteuid() } != 0 && unsafe { libc::geteuid() } != owner {
+        let euid = unsafe { libc::geteuid() };
+        if euid != 0 && euid != owner {
             return Err(permission_denied());
         }
 
@@ -179,7 +180,7 @@ impl SafeDir {
             self.open_file_cstr(&name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL, 0o600)?;
         file.write_all(contents)?;
         fchmod(&file, 0o600)?;
-        if unsafe { libc::geteuid() } == 0 && owner != 0 {
+        if euid == 0 && owner != 0 {
             fchown(&file, owner)?;
         }
         Ok(())
@@ -244,15 +245,9 @@ impl SafeDir {
     pub(crate) fn rename_file(&self, from: &str, to: &str) -> io::Result<()> {
         let from = component_name(std::ffi::OsStr::new(from))?;
         let to = component_name(std::ffi::OsStr::new(to))?;
+        let dir_fd = self.file.as_raw_fd();
         // SAFETY: both names are live NUL-terminated strings and self.file is a live dir fd.
-        let result = unsafe {
-            libc::renameat(
-                self.file.as_raw_fd(),
-                from.as_ptr(),
-                self.file.as_raw_fd(),
-                to.as_ptr(),
-            )
-        };
+        let result = unsafe { libc::renameat(dir_fd, from.as_ptr(), dir_fd, to.as_ptr()) };
         if result < 0 {
             return Err(io::Error::last_os_error());
         }

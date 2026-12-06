@@ -59,11 +59,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
     setup_logging(&ctx, Path::new("logs/tui.log"), max_log_level)?;
 
     // Validate theme and keymap before sudo prompt or entering alternate screen.
-    Theme::init(&settings.theme)?;
+    let theme = Theme::from_config(&settings.theme)?;
     let keymap = Keymap::from_config(&settings.keybinds)?;
 
     let (backend, caps) = connect_backend(uid).await?;
-    App::new(backend, caps, keymap).run().await?;
+    App::new(backend, caps, theme, keymap).run().await?;
     Ok(())
 }
 
