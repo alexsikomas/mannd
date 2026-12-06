@@ -71,3 +71,11 @@ cd mannd
     - Possibly animated
 
 <hr style="visibility: hidden"/>
+
+## AI disclosure
+
+The bulk of this codebase was made without AI generation. This started as a learning project about networking on Linux as well as a way to practice Rust. I now feel that I know both to a sufficent extent as to satisfy my original learning goal.
+
+As a result, I have now started to incorporate some AI-generated patches, all of which are still human-reviewed to the same scrutiny I would have of my own code.
+
+The first AI-generated patches came on the 9th of November 2026 before that this codebase was AI-free. By the [0rwx](https://0rwx.com/) framework of AI usage the current codebase would land at AI:W, though I still write lots of the code myself as well.
