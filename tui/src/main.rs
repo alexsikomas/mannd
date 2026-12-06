@@ -1,8 +1,7 @@
 use futures::{SinkExt, StreamExt};
 use mannd::{
-    UNIX_SOCK_PATH, context,
+    RuntimeContext, UNIX_SOCK_PATH,
     error::ManndError,
-    init_ctx,
     state::messages::{Capability, NetworkAction, NetworkState},
     utils::setup_logging,
 };
@@ -10,7 +9,7 @@ use postcard::{from_bytes_cobs, to_stdvec_cobs};
 use std::{
     error::Error,
     io::ErrorKind,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{ExitCode, Stdio},
     str::FromStr,
     time::Duration,
@@ -53,11 +52,11 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let uid = unsafe { libc::geteuid() };
-    let settings = init_ctx(uid)?;
+    let (ctx, settings) = RuntimeContext::load(uid)?;
 
     // create log dir before backend can, preventing them from being owned by root
     let max_log_level = Level::from_str(&settings.debug.max_log_level)?;
-    setup_logging(context().storage.join("logs/tui.log"), max_log_level, uid)?;
+    setup_logging(&ctx, Path::new("logs/tui.log"), max_log_level)?;
 
     SETTINGS
         .set(settings)

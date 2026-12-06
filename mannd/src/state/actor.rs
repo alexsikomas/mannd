@@ -4,7 +4,7 @@ use tracing::{info, instrument};
 use zbus::Message;
 
 use crate::{
-    controller::{Controller, WifiDaemonType, WirelessAdapter},
+    controller::{Controller, WifiDaemonType},
     error::ManndError,
     state::{
         messages::{
@@ -13,7 +13,9 @@ use crate::{
         },
         signals::SignalManager,
     },
+    store::LoadedStore,
     wireguard::{WG_DIR, wg_ini::list_wg_profiles},
+    wireless::wifi_config::WifiConfig,
 };
 
 /// Lives for as long as the daemon does, whichever client is connected
@@ -24,9 +26,9 @@ pub struct NetworkActor {
 }
 
 impl NetworkActor {
-    #[instrument(err)]
-    pub async fn new() -> Result<Self, ManndError> {
-        let mut controller = Controller::new().await?;
+    #[instrument(err, skip(loaded, wifi_config))]
+    pub async fn new(loaded: LoadedStore, wifi_config: WifiConfig) -> Result<Self, ManndError> {
+        let mut controller = Controller::new(loaded, wifi_config).await?;
         controller.connect_wifi_adapter().await;
         Ok(Self {
             controller,
@@ -210,17 +212,16 @@ impl NetworkActor {
         Ok(())
     }
 
-    /// Runs the operation, then reports the interfaces as they now stand
     #[instrument(skip_all)]
     async fn handle_wpa_action(&mut self, action: &WpaAction, state_send: &mut Vec<NetworkState>) {
-        let Some(WirelessAdapter::Wpa(wpa)) = self.controller.wifi.as_mut() else {
-            return;
-        };
-
         let res = match action {
             WpaAction::GetInterfaces => Ok(()),
-            WpaAction::CreateInterface(ifname) => wpa.create_interface(ifname).await,
-            WpaAction::RemoveInterface(ifname) => wpa.remove_interface(ifname).await,
+            WpaAction::CreateInterface(ifname) => {
+                self.controller.wpa_create_interface(ifname).await
+            }
+            WpaAction::RemoveInterface(ifname) => {
+                self.controller.wpa_remove_interface(ifname).await
+            }
         };
         if let Err(e) = res {
             tracing::error!(?action, "[WPA]: Action failed. {e}");
@@ -230,7 +231,7 @@ impl NetworkActor {
             )));
         }
 
-        match wpa.get_interfaces().await {
+        match self.controller.wpa_interfaces().await {
             Ok(interfaces) => state_send.push(NetworkState::SetWpaInterfaces(interfaces)),
             Err(e) => {
                 tracing::error!("[WPA]: Failed to get interfaces. {e}");

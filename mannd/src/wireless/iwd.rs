@@ -14,7 +14,6 @@ use zbus::{
 
 use crate::{
     error::ManndError,
-    modify_state,
     store::{NetworkId, NetworkProfile, NetworkSummary, Secret, SecurityKind, WifiCredentials},
     utils::ssid_to_hex,
     wireless::{
@@ -22,7 +21,6 @@ use crate::{
         agent::AgentState,
         common::{NetworkFlags, get_prop_from_proxy},
     },
-    with_state,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -69,8 +67,12 @@ impl WifiBackend for Iwd {
         }
     }
 
-    #[instrument(err, skip(self))]
-    async fn get_networks(&self) -> Result<Vec<NetworkSummary>, ManndError> {
+    #[instrument(err, skip(self, _saved))]
+    async fn get_networks(
+        &self,
+        _saved: &[NetworkProfile],
+        _show_hidden: bool,
+    ) -> Result<Vec<NetworkSummary>, ManndError> {
         let station = self.get_interface_proxy("Station").await?;
         let nearby_raw: Vec<(OwnedObjectPath, i16)> =
             station.call("GetOrderedNetworks", &()).await?;
@@ -117,15 +119,7 @@ impl WifiBackend for Iwd {
             );
         }
 
-        let mut networks: Vec<NetworkSummary> = by_id.into_values().collect();
-        with_state(|state| {
-            state
-                .wifi_config
-                .ui
-                .sort_networks_by
-                .sort_networks(&mut networks);
-        });
-        Ok(networks)
+        Ok(by_id.into_values().collect())
     }
 
     #[instrument(err, skip_all)]
@@ -137,26 +131,15 @@ impl WifiBackend for Iwd {
             WifiCredentials::None => None,
         };
 
-        self.connect_by_id(&profile.id, password.as_deref()).await?;
-
-        modify_state(|state| {
-            if let Some(existing) = state
-                .app
-                .saved_networks
-                .iter_mut()
-                .find(|n| n.id == profile.id)
-            {
-                *existing = profile.clone();
-            } else {
-                state.app.saved_networks.push(profile.clone());
-            }
-            let _ = state.db.write_app_state(&state.app);
-        });
-        Ok(())
+        self.connect_by_id(&profile.id, password.as_deref()).await
     }
 
     #[instrument(err, skip_all)]
-    async fn connect_known(&self, id: &NetworkId) -> Result<(), ManndError> {
+    async fn connect_known(
+        &self,
+        id: &NetworkId,
+        _saved: Option<&NetworkProfile>,
+    ) -> Result<(), ManndError> {
         self.connect_by_id(id, None).await
     }
 
@@ -192,10 +175,6 @@ impl WifiBackend for Iwd {
         match res {
             Ok(()) => {
                 info!("Successfully forgot: {}", id.ssid);
-                modify_state(|state| {
-                    state.app.saved_networks.retain(|n| n.id != *id);
-                    let _ = state.db.write_app_state(&state.app);
-                });
                 Ok(())
             }
             Err(e) => {

@@ -35,17 +35,14 @@
 //! It should be noted that the frontend also uses this error type.
 
 use std::{
-    ffi::CStr,
+    ffi::{CStr, OsStr},
+    mem::MaybeUninit,
+    os::unix::ffi::OsStrExt,
     path::PathBuf,
-    sync::{Arc, OnceLock, RwLock},
+    ptr,
 };
 
-use crate::{
-    config::{AppConfig, CONFIG_DIR},
-    error::ManndError,
-    store::{ApplicationState, ManndStore},
-    wireless::wifi_config::WifiConfig,
-};
+use crate::{config::AppConfig, error::ManndError};
 
 pub mod config;
 pub mod controller;
@@ -61,112 +58,84 @@ pub mod wireless;
 
 pub const UNIX_SOCK_PATH: &str = "/run/mannd.sock";
 
-#[derive(Debug)]
-pub struct GlobalContext {
-    /// The user being running app, who owns everything written under `home`
+#[derive(Debug, Clone)]
+pub struct RuntimeContext {
     pub uid: u32,
     pub home: PathBuf,
-    pub config_home: PathBuf,
-    /// Expanded `storage.path` from the app config
     pub storage: PathBuf,
 }
 
-#[derive(Debug)]
-pub struct GlobalState {
-    pub db: ManndStore,
-    pub app: ApplicationState,
-    pub wifi_config: Arc<WifiConfig>,
+impl RuntimeContext {
+    pub fn load(uid: u32) -> Result<(Self, AppConfig), ManndError> {
+        let home = uid_to_home(uid)?;
+        let config = AppConfig::load(&home, uid)?;
+        let ctx = Self {
+            uid,
+            storage: PathBuf::from(&config.storage.path),
+            home,
+        };
+        Ok((ctx, config))
+    }
 }
 
-pub static APP_CTX: OnceLock<GlobalContext> = OnceLock::new();
-
-/// Resolves the home directory of `uid`, loads that user's settings and
-/// sets the global context. Shared entry point of the daemon and the TUI.
-pub fn init_ctx(uid: u32) -> Result<AppConfig, ManndError> {
-    let home = uid_to_home(uid)?;
-    let config = AppConfig::load(&home, uid)?;
-
-    let ctx = GlobalContext {
-        uid,
-        config_home: home.join(CONFIG_DIR),
-        storage: PathBuf::from(&config.storage.path),
-        home,
+fn uid_to_home(uid: u32) -> Result<PathBuf, ManndError> {
+    let mut buf_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
+        n if n > 0 => usize::try_from(n).unwrap_or(1024),
+        _ => 1024,
     };
 
-    APP_CTX.set(ctx).map_err(|_| {
-        ManndError::OperationFailed("Application context already initialized".into())
-    })?;
-    Ok(config)
-}
+    loop {
+        let mut pwd = MaybeUninit::<libc::passwd>::uninit();
+        let mut buf = vec![0u8; buf_len];
+        let mut result = ptr::null_mut();
 
-static APP_STATE: RwLock<Option<GlobalState>> = RwLock::new(None);
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &raw mut result,
+            )
+        };
 
-pub struct GlobalStateGuard;
-impl GlobalStateGuard {
-    pub fn init() -> Result<Self, ManndError> {
-        let db = ManndStore::init()?;
-        let app = db.get_app_state()?;
-        let wifi_config = Arc::new(WifiConfig::load_or_default()?);
-
-        *APP_STATE.write().unwrap() = Some(GlobalState {
-            db,
-            app,
-            wifi_config,
-        });
-
-        Ok(Self)
-    }
-}
-
-impl Drop for GlobalStateGuard {
-    fn drop(&mut self) {
-        let mut state_lock = APP_STATE.write().unwrap();
-        if let Some(ref mut state) = *state_lock
-            && let Err(e) = state.db.write_app_state(&state.app)
-        {
-            tracing::warn!("Failed to save during drop: {}", e.to_string());
+        if rc == libc::ERANGE {
+            buf_len = buf_len.saturating_mul(2);
+            if buf_len > 1024 * 1024 {
+                return Err(ManndError::OperationFailed(
+                    "passwd entry exceeded buffer limit".into(),
+                ));
+            }
+            continue;
         }
-        state_lock.take();
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc).into());
+        }
+        if result.is_null() {
+            return Err(ManndError::OperationFailed(format!(
+                "UID {uid} has no home directory"
+            )));
+        }
+
+        // SAFETY: `result` is non-null, so `getpwuid_r` initialized `pwd` backed by `buf`.
+        let pw_dir = unsafe { (*result).pw_dir };
+        if pw_dir.is_null() {
+            return Err(ManndError::OperationFailed(format!(
+                "UID {uid} has no home directory"
+            )));
+        }
+        let bytes = unsafe { CStr::from_ptr(pw_dir) }.to_bytes();
+        return Ok(PathBuf::from(OsStr::from_bytes(bytes)));
     }
 }
 
-/// Returns false on None states
-pub fn modify_state<F>(modifier: F) -> bool
-where
-    F: FnOnce(&mut GlobalState),
-{
-    let mut state_lock = APP_STATE.write().unwrap();
-    state_lock.as_mut().is_some_and(|state| {
-        modifier(state);
-        true
-    })
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub fn with_state<F, R>(reader: F) -> Option<R>
-where
-    F: FnOnce(&GlobalState) -> R,
-{
-    let state_lock = APP_STATE.read().unwrap();
-    (*state_lock).as_ref().map(reader)
-}
-
-/// # Panics
-///
-/// If [`GlobalContext`] hasn't been initialised
-pub fn context() -> &'static GlobalContext {
-    APP_CTX
-        .get()
-        .expect("Global Context has yet to be initialised")
-}
-
-/// Resolves a home directory for a given uid via `getpwuid`.
-fn uid_to_home(uid: u32) -> Result<PathBuf, ManndError> {
-    let pwd = unsafe { libc::getpwuid(uid) };
-    if pwd.is_null() {
-        return Err(ManndError::OperationFailed(format!(
-            "UID {uid} has no home directory"
-        )));
+    #[test]
+    fn resolves_current_uid_home() {
+        let home = uid_to_home(unsafe { libc::geteuid() }).unwrap();
+        assert!(home.is_absolute());
     }
-    let home_str = unsafe { CStr::from_ptr((*pwd).pw_dir) };
-    Ok(PathBuf::from(home_str.to_string_lossy().into_owned()))
 }

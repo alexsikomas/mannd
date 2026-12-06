@@ -7,7 +7,6 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
-    sync::Arc,
     time::Duration,
 };
 
@@ -24,15 +23,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 use crate::{
     error::ManndError,
-    modify_state,
-    store::{NetworkId, NetworkProfile, NetworkSummary, SecurityKind, WifiCredentials, WpaState},
+    store::{NetworkId, NetworkProfile, NetworkSummary, SecurityKind, WifiCredentials},
     utils::{list_interfaces, validate_profile, wpa_bssid_to_string},
     wireless::{
         WifiBackend,
         common::{NetworkFlags, get_prop_from_proxy},
-        wifi_config::WpaAutoscan,
+        wifi_config::{WifiConfig, WpaAutoscan},
     },
-    with_state,
 };
 
 #[derive(Debug)]
@@ -67,14 +64,14 @@ impl WifiBackend for WpaSupplicant {
         Ok(Some(stream))
     }
 
-    #[instrument(err, skip(self))]
-    async fn get_networks(&self) -> Result<Vec<NetworkSummary>, ManndError> {
-        let saved_profiles =
-            with_state(|state| state.app.saved_networks.clone()).unwrap_or_default();
-        let known_ids = self.known_identities(&saved_profiles).await;
-        let connected = self.connected_identity(&saved_profiles).await;
-        let show_hidden =
-            with_state(|state| state.wifi_config.ui.show_hidden_networks).unwrap_or(false);
+    #[instrument(err, skip(self, saved))]
+    async fn get_networks(
+        &self,
+        saved: &[NetworkProfile],
+        show_hidden: bool,
+    ) -> Result<Vec<NetworkSummary>, ManndError> {
+        let known_ids = self.known_identities(saved).await;
+        let connected = self.connected_identity(saved).await;
 
         let mut by_id: HashMap<NetworkId, (NetworkSummary, u16)> = HashMap::default();
         for bss in self
@@ -128,16 +125,7 @@ impl WifiBackend for WpaSupplicant {
             summary.flags |= NetworkFlags::KNOWN | NetworkFlags::CONNECTED;
         }
 
-        let mut res: Vec<NetworkSummary> = by_id.into_values().map(|(n, _)| n).collect();
-        with_state(|state| {
-            state
-                .wifi_config
-                .ui
-                .sort_networks_by
-                .sort_networks(&mut res);
-        });
-
-        Ok(res)
+        Ok(by_id.into_values().map(|(n, _)| n).collect())
     }
 
     #[instrument(err, skip_all)]
@@ -149,37 +137,18 @@ impl WifiBackend for WpaSupplicant {
             return Err(err);
         }
 
-        modify_state(|state| {
-            if let Some(existing) = state
-                .app
-                .saved_networks
-                .iter_mut()
-                .find(|n| n.id == profile.id)
-            {
-                *existing = profile.clone();
-            } else {
-                state.app.saved_networks.push(profile.clone());
-            }
-            let _ = state.db.write_app_state(&state.app);
-        });
         Ok(())
     }
 
     #[instrument(err, skip_all)]
-    async fn connect_known(&self, id: &NetworkId) -> Result<(), ManndError> {
+    async fn connect_known(
+        &self,
+        id: &NetworkId,
+        saved: Option<&NetworkProfile>,
+    ) -> Result<(), ManndError> {
         if !id.security.is_supported() {
             return Err(ManndError::UnsupportedSecurity(id.security));
         }
-
-        let saved = with_state(|state| {
-            state
-                .app
-                .saved_networks
-                .iter()
-                .find(|p| p.id == *id)
-                .cloned()
-        })
-        .flatten();
 
         let network_paths = self
             .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
@@ -197,7 +166,7 @@ impl WifiBackend for WpaSupplicant {
             Some(path) => path,
             // The supplicant may have been restarted and lost the profile.
             None => match saved {
-                Some(profile) => self.add_network(&profile).await?,
+                Some(profile) => self.add_network(profile).await?,
                 None => return Err(ManndError::NetworkNotFound),
             },
         };
@@ -228,11 +197,6 @@ impl WifiBackend for WpaSupplicant {
             }
         }
 
-        modify_state(|state| {
-            state.app.saved_networks.retain(|n| n.id != *id);
-            let _ = state.db.write_app_state(&state.app);
-        });
-
         Ok(())
     }
 }
@@ -240,15 +204,12 @@ impl WifiBackend for WpaSupplicant {
 // ── Public API ───────────────────────────────────────────────────────────────
 
 impl WpaSupplicant {
-    /// Construct a new `WpaSupplicant` backend.
-    ///
-    /// Looks up all currently managed interfaces from D-Bus and picks the
-    /// active one according to this preference order:
-    ///   1. `preferred_interface` from `wifi.conf`
-    ///   2. The interface name persisted in `WpaState` (last session's choice)
-    ///   3. The first managed interface found
-    #[instrument(err, skip(conn))]
-    pub async fn new(state: WpaState, conn: Connection) -> Result<Self, ManndError> {
+    #[instrument(err, skip(conn, config))]
+    pub async fn new(
+        preferred_iface: Option<&str>,
+        config: &WifiConfig,
+        conn: Connection,
+    ) -> Result<Self, ManndError> {
         let service = String::from("fi.w1.wpa_supplicant1");
         let path = String::from("/fi/w1/wpa_supplicant1");
 
@@ -259,11 +220,18 @@ impl WpaSupplicant {
             conn,
         };
 
-        wpa.pick_active_interface(&state.active_interface_name)
-            .await?;
-        wpa.apply_global_policy().await?;
+        wpa.pick_active_interface(
+            config.general.preferred_interface.as_deref(),
+            preferred_iface,
+        )
+        .await?;
+        wpa.apply_global_policy(config).await?;
 
         Ok(wpa)
+    }
+
+    pub fn active_interface_name(&self) -> Option<&str> {
+        self.active_interface.as_ref().map(|m| m.name.as_str())
     }
 
     /// Returns every known interface (both managed by `wpa_supplicant` and
@@ -299,19 +267,25 @@ impl WpaSupplicant {
         Ok(result)
     }
 
-    /// Register a new interface with `wpa_supplicant` and make it the active one.
-    #[instrument(err, skip(self))]
-    pub async fn create_interface(&mut self, ifname: &str) -> Result<(), ManndError> {
+    #[instrument(err, skip(self, config))]
+    pub async fn create_interface(
+        &mut self,
+        ifname: &str,
+        config: &WifiConfig,
+    ) -> Result<(), ManndError> {
         let managed = self.create_interface_on_dbus(ifname).await?;
+        let proxy = self.get_interface_proxy(managed.path.clone()).await?;
+        self.apply_global_policy_on_proxy(&proxy, config).await?;
         self.active_interface = Some(managed);
-        self.write_state()?;
         Ok(())
     }
 
-    /// Deregister an interface from `wpa_supplicant`.  If it was the active
-    /// interface the backend will attempt to fall back to another managed one.
-    #[instrument(err, skip(self))]
-    pub async fn remove_interface(&mut self, ifname: &str) -> Result<(), ManndError> {
+    #[instrument(err, skip(self, config))]
+    pub async fn remove_interface(
+        &mut self,
+        ifname: &str,
+        config: &WifiConfig,
+    ) -> Result<(), ManndError> {
         let ifaces = self.get_interfaces().await?;
 
         let Some(target) = ifaces.iter().find_map(|i| match i {
@@ -334,11 +308,10 @@ impl WpaSupplicant {
             .is_some_and(|a| a.name == ifname);
 
         if was_active {
-            // Try to pick a replacement from what remains on D-Bus
-            self.pick_active_interface(&None).await?;
+            self.pick_active_interface(config.general.preferred_interface.as_deref(), None)
+                .await?;
         }
 
-        self.write_state()?;
         Ok(())
     }
 }
@@ -636,17 +609,13 @@ impl WpaSupplicant {
             .and_then(|props| Self::identity_from_properties(&props))
     }
 
-    /// Select the active interface according to:
-    ///   1. `preferred_interface` from config
-    ///   2. `preferred_name` argument (last session's persisted name)
-    ///   3. First available managed interface
     async fn pick_active_interface(
         &mut self,
-        preferred_name: &Option<String>,
+        config_pref: Option<&str>,
+        saved_pref: Option<&str>,
     ) -> Result<(), ManndError> {
         let iface_paths = self.get_managed_interface_paths().await?;
 
-        // Build a (name, path) map for the currently managed interfaces
         let mut by_name: HashMap<String, ManagedInterface> = HashMap::new();
         for path in iface_paths {
             let proxy = self.get_interface_proxy(path.clone()).await?;
@@ -654,34 +623,30 @@ impl WpaSupplicant {
             by_name.insert(ifname.clone(), ManagedInterface::new(ifname, path));
         }
 
-        let config_pref: Option<String> =
-            with_state(|state| state.wifi_config.general.preferred_interface.clone()).flatten();
-
-        self.active_interface = [config_pref.as_deref(), preferred_name.as_deref()]
+        self.active_interface = [config_pref, saved_pref]
             .into_iter()
             .flatten()
             .find_map(|name| by_name.remove(name))
             .or_else(|| by_name.into_values().next());
 
-        self.write_state()?;
         Ok(())
     }
 
-    #[instrument(err, skip(self))]
-    async fn apply_global_policy(&self) -> Result<(), ManndError> {
+    #[instrument(err, skip(self, config))]
+    async fn apply_global_policy(&self, config: &WifiConfig) -> Result<(), ManndError> {
         let iface_paths = self.get_managed_interface_paths().await?;
         for path in iface_paths {
             let proxy = self.get_interface_proxy(path).await?;
-            self.apply_global_policy_on_proxy(&proxy).await?;
+            self.apply_global_policy_on_proxy(&proxy, config).await?;
         }
         Ok(())
     }
 
-    async fn apply_global_policy_on_proxy(&self, proxy: &Proxy<'_>) -> Result<(), ManndError> {
-        let Some(config) = with_state(|state| Arc::clone(&state.wifi_config)) else {
-            return Ok(());
-        };
-
+    async fn apply_global_policy_on_proxy(
+        &self,
+        proxy: &Proxy<'_>,
+        config: &WifiConfig,
+    ) -> Result<(), ManndError> {
         if let Some(country) = &config.general.country {
             proxy.set_property("Country", country.clone()).await?;
         }
@@ -720,14 +685,6 @@ impl WpaSupplicant {
     {
         let proxy = self.active_interface_proxy().await?;
         proxy.call_noreply(method_name, &body).await?;
-        Ok(())
-    }
-
-    fn write_state(&self) -> Result<(), ManndError> {
-        let wpa_state = WpaState {
-            active_interface_name: self.active_interface.as_ref().map(|m| m.name.clone()),
-        };
-        with_state(|state| state.db.write_wpa_state(&wpa_state)).transpose()?;
         Ok(())
     }
 

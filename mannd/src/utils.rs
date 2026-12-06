@@ -4,13 +4,13 @@
 //!
 //! Can be used by the frontend aswell.
 
-use std::{ffi::CString, fmt::Write, fs, net::IpAddr, path::PathBuf};
+use std::{ffi::CString, fmt::Write, fs, net::IpAddr, path::Path};
 
 use tracing::{Level, instrument};
 use tracing_subscriber::FmtSubscriber;
 
 use crate::{
-    context,
+    RuntimeContext,
     error::ManndError,
     safe_fs::SafeDir,
     store::{NetworkProfile, SecurityKind, WifiCredentials},
@@ -19,25 +19,22 @@ use crate::{
 const SYS_NET_PATH: &str = "/sys/class/net";
 const SYS_VIRT_PATH: &str = "/sys/devices/virtual";
 
-/// Opens a log file beneath the configured storage directory.
-pub fn setup_logging(path: PathBuf, max_log_level: Level, uid: u32) -> Result<(), ManndError> {
-    let ctx = context();
-    let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, uid)?;
-    let relative = path
-        .strip_prefix(&ctx.storage)
-        .map_err(|_| ManndError::OperationFailed("Log path must be within storage".to_string()))?;
-    let parent_rel = relative
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new(""));
-    let Some(name) = relative.file_name().and_then(std::ffi::OsStr::to_str) else {
+pub fn setup_logging(
+    ctx: &RuntimeContext,
+    relative_path: &Path,
+    max_log_level: Level,
+) -> Result<(), ManndError> {
+    let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, ctx.uid)?;
+    let parent_rel = relative_path.parent().unwrap_or_else(|| Path::new(""));
+    let Some(name) = relative_path.file_name().and_then(std::ffi::OsStr::to_str) else {
         return Err(ManndError::OperationFailed("Invalid log path".to_string()));
     };
     let parent = if parent_rel.as_os_str().is_empty() {
         storage
     } else {
-        storage.ensure_relative(parent_rel, uid)?
+        storage.ensure_relative(parent_rel, ctx.uid)?
     };
-    let log_file = parent.open_log_file(name, uid)?;
+    let log_file = parent.open_log_file(name, ctx.uid)?;
 
     let subscriber = FmtSubscriber::builder()
         .compact()

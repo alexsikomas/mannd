@@ -1,5 +1,5 @@
 use crate::{
-    context, error::ManndError, safe_fs::SafeDir, store::NetworkSummary,
+    RuntimeContext, error::ManndError, safe_fs::SafeDir, store::NetworkSummary,
     wireless::common::NetworkFlags,
 };
 use serde::{Deserialize, Serialize};
@@ -18,9 +18,8 @@ pub struct WifiConfig {
 }
 
 impl WifiConfig {
-    pub fn load_or_default() -> Result<Self, ManndError> {
+    pub fn load_or_default(ctx: &RuntimeContext) -> Result<Self, ManndError> {
         const MAX_CONFIG_SIZE: usize = 1024 * 1024;
-        let ctx = context();
         let storage = SafeDir::open_storage(&ctx.home, &ctx.storage, ctx.uid)?;
 
         let raw = storage.read_or_create_user_file(

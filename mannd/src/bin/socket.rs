@@ -14,14 +14,15 @@
 use clap::Parser;
 use futures::{SinkExt, StreamExt};
 use mannd::{
-    GlobalStateGuard, UNIX_SOCK_PATH, context,
+    RuntimeContext, UNIX_SOCK_PATH,
     error::ManndError,
-    init_ctx,
     state::{
         actor::NetworkActor,
         messages::{Failure, NetworkAction, NetworkState, Process, Started, WifiAction},
     },
+    store::ManndStore,
     utils::setup_logging,
+    wireless::wifi_config::WifiConfig,
 };
 use postcard::to_stdvec_cobs;
 use std::{
@@ -30,7 +31,7 @@ use std::{
     future::pending,
     io::{self, Write},
     os::unix::fs::{PermissionsExt, chown},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     str::FromStr,
     time::Duration,
@@ -76,14 +77,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let args = Args::parse();
-    let config = init_ctx(args.target_uid)?;
+    let (ctx, config) = RuntimeContext::load(args.target_uid)?;
     let max_log_level = Level::from_str(&config.debug.max_log_level)?;
-    let socket_log = context().storage.join("logs/socket.log");
-    setup_logging(socket_log, max_log_level, args.target_uid)?;
+    setup_logging(&ctx, Path::new("logs/socket.log"), max_log_level)?;
 
-    let socket = UnixSocketGuard::new(UNIX_SOCK_PATH).await?;
-    let _state = GlobalStateGuard::init()?;
-    let mut actor = NetworkActor::new().await?;
+    let socket = UnixSocketGuard::new(UNIX_SOCK_PATH, ctx.uid).await?;
+    let loaded = ManndStore::open(&ctx)?;
+    let wifi_config = WifiConfig::load_or_default(&ctx)?;
+    let mut actor = NetworkActor::new(loaded, wifi_config).await?;
 
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -117,7 +118,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 }
 
                 // may have launched before iwd/wpa, so check again
-                if actor.controller.wifi.is_none() {
+                if actor.controller.get_wifi_daemon_type().is_none() {
                     actor.controller.connect_wifi_adapter().await;
                 }
                 client = Some(new_client);
@@ -154,9 +155,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     info!("Shutting down...");
     drop(client);
-    if let Err(e) = actor.controller.exit().await {
-        tracing::warn!("Cleanup before exit failed: {e}");
-    }
+    actor.controller.exit().await;
 
     Ok(res?)
 }
@@ -233,9 +232,7 @@ struct UnixSocketGuard {
 }
 
 impl UnixSocketGuard {
-    /// Binds `path` for the target user, gives up if
-    /// client already running
-    async fn new(path: &str) -> Result<Self, ManndError> {
+    async fn new(path: &str, uid: u32) -> Result<Self, ManndError> {
         if UnixStream::connect(path).await.is_ok() {
             return Err(ManndError::AlreadyRunning);
         }
@@ -243,7 +240,7 @@ impl UnixSocketGuard {
         // nobody is listening, anything left here is stale
         let _ = fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
-        chown(path, Some(context().uid), None)?;
+        chown(path, Some(uid), None)?;
         fs::set_permissions(path, Permissions::from_mode(0o600))?;
 
         Ok(Self {
