@@ -8,8 +8,8 @@ use mannd::{
 use crate::{
     keys::KeyAction,
     state::{
-        AppContext, Component, Cursor, SelectableList, StateCommand, StateResult,
-        prompts::{PromptState, PskConnectionPrompt, WpaInterfacePrompt},
+        AppContext, Component, Cursor, PopupType, SelectableList, StateCommand, StateResult,
+        prompts::{InfoPrompt, PromptState, PskConnectionPrompt, WpaInterfacePrompt},
     },
 };
 
@@ -67,7 +67,10 @@ impl WifiState {
 
         if let Some(ap) = networks.get(self.network_cursor.index) {
             let flags = ap.flags;
-            if flags.contains(NetworkFlags::NEARBY) && !flags.contains(NetworkFlags::CONNECTED) {
+            if flags.contains(NetworkFlags::NEARBY)
+                && !flags.contains(NetworkFlags::CONNECTED)
+                && ap.id.security.is_supported()
+            {
                 self.actions.items.push(ConnectionAction::Connect);
             }
 
@@ -141,8 +144,23 @@ impl Component for WifiState {
                                             PromptState::PskConnect(prompt),
                                         ))
                                     }
-                                    SecurityKind::Enterprise | SecurityKind::Unsupported => {
-                                        StateResult::Consumed
+                                    SecurityKind::Enterprise => {
+                                        StateResult::Command(StateCommand::Prompt(
+                                            PromptState::Info(InfoPrompt::new(
+                                                "Enterprise (802.1X) networks are not supported yet"
+                                                    .to_string(),
+                                                PopupType::Error,
+                                            )),
+                                        ))
+                                    }
+                                    SecurityKind::Unsupported => {
+                                        StateResult::Command(StateCommand::Prompt(
+                                            PromptState::Info(InfoPrompt::new(
+                                                "This network's security mode is not supported"
+                                                    .to_string(),
+                                                PopupType::Error,
+                                            )),
+                                        ))
                                     }
                                 }
                             } else {
@@ -208,6 +226,37 @@ impl ConnectionAction {
             Self::Disconnect => "Disconnect",
             Self::Interfaces => "Interfaces",
             Self::Forget => "Forget",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mannd::store::NetworkId;
+
+    fn nearby(security: SecurityKind) -> NetworkSummary {
+        NetworkSummary {
+            id: NetworkId::new("corp", security),
+            flags: NetworkFlags::NEARBY,
+            signal_dbm: Some(-60),
+            seen_bssid: None,
+            freq_mhz: None,
+        }
+    }
+
+    #[test]
+    fn connect_action_hidden_for_enterprise_and_unsupported_networks() {
+        let mut wifi = WifiState::new(&WifiDaemonType::Iwd);
+
+        for security in [SecurityKind::Enterprise, SecurityKind::Unsupported] {
+            wifi.refresh_available_actions(&[nearby(security)]);
+            assert!(!wifi.actions.items.contains(&ConnectionAction::Connect));
+        }
+
+        for security in [SecurityKind::Open, SecurityKind::Wpa2, SecurityKind::Wpa3Sae] {
+            wifi.refresh_available_actions(&[nearby(security)]);
+            assert!(wifi.actions.items.contains(&ConnectionAction::Connect));
         }
     }
 }

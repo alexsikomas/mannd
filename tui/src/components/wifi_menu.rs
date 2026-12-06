@@ -140,10 +140,15 @@ impl Widget for Connection<'_> {
 impl<'a> Connection<'a> {
     fn security_span(security: SecurityKind, network_style: Style) -> Span<'a> {
         match security {
-            SecurityKind::Open | SecurityKind::Owe => {
-                Span::styled(" (Open)".to_string(), network_style)
+            SecurityKind::Open => Span::styled(" (Open)".to_string(), network_style),
+            SecurityKind::Owe => Span::styled(" (OWE)".to_string(), network_style),
+            SecurityKind::Wpa2 | SecurityKind::Wpa3Sae | SecurityKind::Wpa3Transition => {
+                Span::styled("  ".to_string(), network_style.bold())
             }
-            _ => Span::styled("  ".to_string(), network_style.bold()),
+            SecurityKind::Enterprise => Span::styled("  (EAP)".to_string(), network_style.bold()),
+            SecurityKind::Unsupported => {
+                Span::styled(" (Unsupported)".to_string(), network_style)
+            }
         }
     }
 

@@ -168,6 +168,10 @@ impl WifiBackend for WpaSupplicant {
 
     #[instrument(err, skip_all)]
     async fn connect_known(&self, id: &NetworkId) -> Result<(), ManndError> {
+        if !id.security.is_supported() {
+            return Err(ManndError::UnsupportedSecurity(id.security));
+        }
+
         let network_paths = self
             .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
             .await?;
@@ -500,8 +504,12 @@ impl WpaSupplicant {
         let signal_dbm = get_prop_from_proxy::<i16>(&proxy, "Signal").await.ok();
         let freq = get_prop_from_proxy::<u16>(&proxy, "Frequency").await?;
 
+        let privacy = get_prop_from_proxy::<bool>(&proxy, "Privacy").await?;
+        let wpa = get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "WPA")
+            .await
+            .unwrap_or_default();
         let rsn = get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "RSN").await?;
-        let security = Self::get_security(&rsn);
+        let security = Self::classify_bss_security(privacy, &wpa, &rsn);
 
         let info = NetworkSummary {
             id: NetworkId::new(ssid, security),
@@ -514,22 +522,23 @@ impl WpaSupplicant {
         Ok((info, freq))
     }
 
-    fn get_security(rsn: &HashMap<String, OwnedVariant>) -> SecurityKind {
-        if rsn.is_empty() {
-            return SecurityKind::Open;
+    fn extract_key_mgmt(ie: &HashMap<String, OwnedVariant>) -> Option<Vec<String>> {
+        if ie.is_empty() {
+            return Some(Vec::new());
         }
-
-        let key_mgmt: Vec<String> = rsn
+        let values = ie
             .get("KeyMgmt")
-            .and_then(|v| Vec::<String>::try_from(v.clone()).ok())
-            .unwrap_or_default();
+            .and_then(|v| Vec::<String>::try_from(v.clone()).ok())?;
+        (!values.is_empty()).then_some(values)
+    }
 
-        if key_mgmt.is_empty() {
-            return SecurityKind::Open;
+    fn classify_key_mgmt_tokens(tokens: &[String]) -> SecurityKind {
+        if tokens.is_empty() {
+            return SecurityKind::Unsupported;
         }
 
         let has = |needle: &str| {
-            key_mgmt
+            tokens
                 .iter()
                 .any(|k| k.to_ascii_lowercase().contains(needle))
         };
@@ -537,21 +546,44 @@ impl WpaSupplicant {
         let sae = has("sae");
         let psk = has("psk");
         let owe = has("owe");
+        let eap = has("eap") || has("8021x");
 
-        if owe {
-            return SecurityKind::Owe;
-        }
         if sae && psk {
-            return SecurityKind::Wpa3Transition;
+            SecurityKind::Wpa3Transition
+        } else if sae {
+            SecurityKind::Wpa3Sae
+        } else if psk {
+            SecurityKind::Wpa2
+        } else if owe {
+            SecurityKind::Owe
+        } else if eap {
+            SecurityKind::Enterprise
+        } else {
+            SecurityKind::Unsupported
         }
-        if sae {
-            return SecurityKind::Wpa3Sae;
-        }
-        if psk {
-            return SecurityKind::Wpa2;
+    }
+
+    fn classify_bss_security(
+        privacy: bool,
+        wpa: &HashMap<String, OwnedVariant>,
+        rsn: &HashMap<String, OwnedVariant>,
+    ) -> SecurityKind {
+        if rsn.is_empty() && wpa.is_empty() {
+            // Privacy bit set with no WPA/RSN IE means legacy encryption (e.g. WEP).
+            return if privacy {
+                SecurityKind::Unsupported
+            } else {
+                SecurityKind::Open
+            };
         }
 
-        SecurityKind::Open
+        let (Some(mut tokens), Some(wpa_tokens)) =
+            (Self::extract_key_mgmt(rsn), Self::extract_key_mgmt(wpa))
+        else {
+            return SecurityKind::Unsupported;
+        };
+        tokens.extend(wpa_tokens);
+        Self::classify_key_mgmt_tokens(&tokens)
     }
 }
 
@@ -753,18 +785,36 @@ mod tests {
 
     #[test]
     fn maps_wpa_key_management_to_security_types() {
+        let empty = HashMap::new();
+        assert_eq!(
+            WpaSupplicant::classify_bss_security(false, &empty, &empty),
+            SecurityKind::Open
+        );
+        assert_eq!(
+            WpaSupplicant::classify_bss_security(true, &empty, &empty),
+            SecurityKind::Unsupported
+        );
+        assert_eq!(
+            WpaSupplicant::classify_bss_security(true, &key_mgmt(&["wpa-psk"]), &empty),
+            SecurityKind::Wpa2
+        );
+
         let cases = [
-            (vec![], SecurityKind::Open),
             (vec!["WPA2-PSK"], SecurityKind::Wpa2),
             (vec!["SAE"], SecurityKind::Wpa3Sae),
             (vec!["WPA-PSK", "SAE"], SecurityKind::Wpa3Transition),
             (vec!["OWE"], SecurityKind::Owe),
-            (vec!["SAE", "PSK", "OWE"], SecurityKind::Owe),
+            (vec!["SAE", "PSK", "OWE"], SecurityKind::Wpa3Transition),
+            (vec!["WPA-EAP"], SecurityKind::Enterprise),
+            (vec!["WPA-EAP-SHA256"], SecurityKind::Enterprise),
+            (vec!["IEEE8021X"], SecurityKind::Enterprise),
+            (vec!["UNKNOWN-AKM"], SecurityKind::Unsupported),
+            (vec![], SecurityKind::Unsupported),
         ];
 
         for (key_mgmt_values, expected) in cases {
             assert_eq!(
-                WpaSupplicant::get_security(&key_mgmt(&key_mgmt_values)),
+                WpaSupplicant::classify_bss_security(true, &empty, &key_mgmt(&key_mgmt_values)),
                 expected,
                 "key management: {key_mgmt_values:?}"
             );
@@ -775,9 +825,31 @@ mod tests {
             Variant::new(42_i32).try_to_owned().unwrap(),
         )]);
         assert_eq!(
-            WpaSupplicant::get_security(&malformed),
-            SecurityKind::Open
+            WpaSupplicant::classify_bss_security(true, &empty, &malformed),
+            SecurityKind::Unsupported
         );
+
+        let missing_key_mgmt = HashMap::from([(
+            "Group".to_string(),
+            Variant::new("ccmp").try_to_owned().unwrap(),
+        )]);
+        assert_eq!(
+            WpaSupplicant::classify_bss_security(true, &empty, &missing_key_mgmt),
+            SecurityKind::Unsupported
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_security_in_add_network_body() {
+        for security in [SecurityKind::Enterprise, SecurityKind::Unsupported] {
+            let err = WpaSupplicant::build_add_network_body(&profile(
+                "corp",
+                security,
+                WifiCredentials::None,
+            ))
+            .unwrap_err();
+            assert!(matches!(err, ManndError::UnsupportedSecurity(s) if s == security));
+        }
     }
 
     #[test]

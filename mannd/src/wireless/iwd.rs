@@ -165,10 +165,11 @@ impl WifiBackend for Iwd {
 
     #[instrument(err, skip_all)]
     async fn forget_network(&self, id: &NetworkId) -> Result<(), ManndError> {
+        let known_path = self.find_known_network_path(id).await?;
         let proxy = Proxy::new(
             &self.conn,
             self.service.clone(),
-            Self::known_network_path(id),
+            known_path,
             "net.connman.iwd.KnownNetwork",
         )
         .await?;
@@ -244,6 +245,10 @@ impl Iwd {
         id: &NetworkId,
         password: Option<&str>,
     ) -> Result<(), ManndError> {
+        if !id.security.is_supported() {
+            return Err(ManndError::UnsupportedSecurity(id.security));
+        }
+
         if let Some(pass) = password
             && let Ok(mut writer) = self.agent_state.try_write()
         {
@@ -253,7 +258,7 @@ impl Iwd {
         let proxy = Proxy::new(
             &self.conn,
             self.service.clone(),
-            self.network_path(id),
+            self.network_path(id)?,
             "net.connman.iwd.Network",
         )
         .await?;
@@ -401,34 +406,78 @@ impl Iwd {
         .await?)
     }
 
-    fn network_path(&self, id: &NetworkId) -> String {
-        format!(
+    async fn find_known_network_path(&self, id: &NetworkId) -> Result<OwnedObjectPath, ManndError> {
+        let obj_proxy = ObjectManagerProxy::new(&self.conn, self.service.clone(), "/").await?;
+        for (path, interfaces) in obj_proxy.get_managed_objects().await? {
+            let Some(props) = interfaces.get("net.connman.iwd.KnownNetwork") else {
+                continue;
+            };
+            let ssid = props
+                .get("Name")
+                .and_then(|v| v.downcast_ref::<&str>().ok())
+                .unwrap_or_default();
+            let sec_str = props
+                .get("Type")
+                .and_then(|v| v.downcast_ref::<&str>().ok())
+                .unwrap_or_default();
+            if ssid == id.ssid && Self::iwd_type_to_security(sec_str) == id.security {
+                return Ok(path);
+            }
+        }
+        Err(ManndError::NetworkNotFound)
+    }
+
+    fn network_path(&self, id: &NetworkId) -> Result<String, ManndError> {
+        Ok(format!(
             "{}/{}_{}",
             self.path,
             ssid_to_hex(&id.ssid),
-            Self::iwd_security_type(id.security)
-        )
+            Self::iwd_security_type(id.security)?
+        ))
     }
 
-    fn known_network_path(id: &NetworkId) -> String {
-        format!(
-            "/net/connman/iwd/{}_{}",
-            ssid_to_hex(&id.ssid),
-            Self::iwd_security_type(id.security)
-        )
-    }
-
-    const fn iwd_security_type(security: SecurityKind) -> &'static str {
+    const fn iwd_security_type(security: SecurityKind) -> Result<&'static str, ManndError> {
         match security {
-            SecurityKind::Open | SecurityKind::Owe => "open",
-            _ => "psk",
+            SecurityKind::Open | SecurityKind::Owe => Ok("open"),
+            SecurityKind::Wpa2 | SecurityKind::Wpa3Sae | SecurityKind::Wpa3Transition => Ok("psk"),
+            SecurityKind::Enterprise | SecurityKind::Unsupported => {
+                Err(ManndError::UnsupportedSecurity(security))
+            }
         }
     }
 
     fn iwd_type_to_security(type_str: &str) -> SecurityKind {
         match type_str {
+            "open" => SecurityKind::Open,
             "psk" => SecurityKind::Wpa2,
-            _ => SecurityKind::Open,
+            "8021x" => SecurityKind::Enterprise,
+            _ => SecurityKind::Unsupported,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_iwd_security_types_fail_closed() {
+        assert_eq!(Iwd::iwd_type_to_security("open"), SecurityKind::Open);
+        assert_eq!(Iwd::iwd_type_to_security("psk"), SecurityKind::Wpa2);
+        assert_eq!(Iwd::iwd_type_to_security("8021x"), SecurityKind::Enterprise);
+        assert_eq!(Iwd::iwd_type_to_security("wep"), SecurityKind::Unsupported);
+        assert_eq!(Iwd::iwd_type_to_security(""), SecurityKind::Unsupported);
+        assert_eq!(Iwd::iwd_type_to_security("unknown"), SecurityKind::Unsupported);
+
+        assert_eq!(Iwd::iwd_security_type(SecurityKind::Open).unwrap(), "open");
+        assert_eq!(Iwd::iwd_security_type(SecurityKind::Wpa2).unwrap(), "psk");
+        assert!(matches!(
+            Iwd::iwd_security_type(SecurityKind::Enterprise),
+            Err(ManndError::UnsupportedSecurity(SecurityKind::Enterprise))
+        ));
+        assert!(matches!(
+            Iwd::iwd_security_type(SecurityKind::Unsupported),
+            Err(ManndError::UnsupportedSecurity(SecurityKind::Unsupported))
+        ));
     }
 }
