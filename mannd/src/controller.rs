@@ -10,8 +10,10 @@
 //!     - [`WireGuard`](crate::wireguard)
 
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc};
-use tokio::sync::RwLock;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 use tracing::{info, instrument};
 use zbus::{Connection, proxy::SignalStream};
 
@@ -26,7 +28,7 @@ use crate::{
     wireguard::network::Wireguard,
     wireless::{
         WifiBackend,
-        agent::{AgentState, IwdAgent},
+        agent::{AgentPassword, IwdAgent},
         iwd::Iwd,
         wifi_config::WifiConfig,
         wpa_supplicant::{WpaInterface, WpaSupplicant},
@@ -109,13 +111,13 @@ impl Controller {
 
     #[instrument(err, skip(self))]
     async fn connect_iwd(&mut self) -> Result<(), ManndError> {
-        let agent_state = Arc::new(RwLock::new(AgentState::default()));
+        let password: AgentPassword = Arc::new(Mutex::new(None));
         let conn = zbus::connection::Builder::system()
-            .serve_at("/org/mannd/IwdAgent", IwdAgent::new(Arc::clone(&agent_state)))
+            .serve_at("/org/mannd/IwdAgent", IwdAgent::new(Arc::clone(&password)))
             .build()
             .await?;
 
-        let iwd = Iwd::new(conn.clone(), agent_state).await?;
+        let iwd = Iwd::new(conn.clone(), password).await?;
         self.connection = conn;
         iwd.register_agent().await?;
         self.wifi = Some(WirelessAdapter::Iwd(iwd));

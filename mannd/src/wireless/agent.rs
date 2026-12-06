@@ -1,19 +1,33 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::sync::RwLock;
 use tracing::info;
 use zbus::{DBusError, OwnedObjectPath, interface};
 
 use crate::store::Secret;
 
-#[derive(Debug, Default)]
-pub struct AgentState {
-    pub username: Option<String>,
-    pub password: Option<Secret>,
+pub type AgentPassword = Arc<Mutex<Option<Secret>>>;
+
+pub struct PasswordGuard {
+    slot: AgentPassword,
+}
+
+impl PasswordGuard {
+    pub fn set(slot: &AgentPassword, password: Option<&str>) -> Self {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = password.map(Secret::new);
+        Self {
+            slot: Arc::clone(slot),
+        }
+    }
+}
+
+impl Drop for PasswordGuard {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 pub struct IwdAgent {
-    state: Arc<RwLock<AgentState>>,
+    password: AgentPassword,
 }
 
 #[derive(Debug, DBusError)]
@@ -22,60 +36,54 @@ enum IwdAgentError {
     Canceled,
 }
 
-pub enum IwdAgentMsg {
-    SetPassword(String),
-}
-
 impl IwdAgent {
-    pub const fn new(state: Arc<RwLock<AgentState>>) -> Self {
-        Self { state }
+    pub const fn new(password: AgentPassword) -> Self {
+        Self { password }
     }
 }
 
 // [docs](https://kernel.googlesource.com/pub/scm/network/wireless/iwd/+/master/doc/agent-api.txt)
 #[interface(name = "net.connman.iwd.Agent")]
-// D-Bus methods need a receiver whether or not they use it
 #[allow(non_snake_case, clippy::unused_self)]
 impl IwdAgent {
-    async fn release(&self) {
-        info!("Relase");
-        let mut writer = self.state.write().await;
-        writer.username = None;
-        writer.password = None;
+    fn release(&self) {
+        info!("Release");
+        *self.password.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    fn requestPassphrase(&self, _network: OwnedObjectPath) -> Result<String, IwdAgentError> {
+    fn requestPassphrase(&self, network: OwnedObjectPath) -> Result<String, IwdAgentError> {
+        let _ = network;
         info!("Passphrase has been requested");
-        let Ok(reader) = self.state.try_read() else {
-            tracing::error!("Error obtaining reading lock.");
-            return Err(IwdAgentError::Canceled);
-        };
-        reader
-            .password
+        self.password
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|secret| secret.expose().to_string())
             .ok_or(IwdAgentError::Canceled)
     }
 
-    // EAP is not supported yet, so the requests below are turned down
+    // EAP is not supported yet, so the requests below are turned down.
 
     fn requestPrivateKeyPassphrase(
         &self,
-        _network: OwnedObjectPath,
+        network: OwnedObjectPath,
     ) -> Result<String, IwdAgentError> {
+        let _ = network;
         info!("Private Key Passphrase");
         Err(IwdAgentError::Canceled)
     }
 
     fn requestUserNameAndPassword(
         &self,
-        _network: OwnedObjectPath,
+        network: OwnedObjectPath,
     ) -> Result<(String, String), IwdAgentError> {
+        let _ = network;
         info!("Username and Password");
         Err(IwdAgentError::Canceled)
     }
 
-    fn requestUserPassword(&self, _network: OwnedObjectPath) -> Result<String, IwdAgentError> {
+    fn requestUserPassword(&self, network: OwnedObjectPath) -> Result<String, IwdAgentError> {
+        let _ = network;
         info!("User Password");
         Err(IwdAgentError::Canceled)
     }

@@ -1,25 +1,15 @@
 //! [Reference](https://w1.fi/wpa_supplicant/devel/dbus.html#dbus_network)
-//!
-//! The `WpaBss` struct has a lot of optional types mainly because it differs significantly to what's provided from a scan vs a connected network.
-//!
-//! When getting networks after a scan there can be duplicate SSIDs because `wpa_supplicant` shows the different possible freqs.
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Debug,
     time::Duration,
 };
 
 use futures::StreamExt;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 use tracing::instrument;
-use zbus::{
-    Connection, DynamicType, ObjectPath, OwnedObjectPath, OwnedVariant, Proxy, Type, Variant,
-    names::MemberName, proxy::SignalStream,
-};
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+use zbus::{Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Variant, proxy::SignalStream};
 
 use crate::{
     error::ManndError,
@@ -27,39 +17,44 @@ use crate::{
     utils::{list_interfaces, validate_profile, wpa_bssid_to_string},
     wireless::{
         WifiBackend,
-        common::{NetworkFlags, get_prop_from_proxy},
+        common::{NetworkFlags, get_all_props, get_prop_from_proxy, merge_summary, proxy},
         wifi_config::{WifiConfig, WpaAutoscan},
     },
 };
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const WPA_SERVICE: &str = "fi.w1.wpa_supplicant1";
+const WPA_ROOT_PATH: &str = "/fi/w1/wpa_supplicant1";
+const WPA_IFACE: &str = "fi.w1.wpa_supplicant1.Interface";
+const WPA_BSS_IFACE: &str = "fi.w1.wpa_supplicant1.BSS";
+const WPA_NET_IFACE: &str = "fi.w1.wpa_supplicant1.Network";
+const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
+
 #[derive(Debug)]
 pub struct WpaSupplicant {
-    /// The currently active managed interface. `None` until one is created.
     active_interface: Option<ManagedInterface>,
-
-    service: String,
-    path: String,
     conn: Connection,
-}
-
-struct ConnectedNetwork {
-    id: NetworkId,
-    bssid: Option<String>,
 }
 
 impl WifiBackend for WpaSupplicant {
     async fn scan_networks(&self) -> Result<Option<SignalStream<'static>>, ManndError> {
+        let iface_proxy = proxy(
+            &self.conn,
+            WPA_SERVICE,
+            self.active_path()?.as_ref(),
+            WPA_IFACE,
+        )
+        .await?;
         // Subscribe before triggering the scan so a fast ScanDone signal isn't missed.
-        let stream = self.get_interface_signal("ScanDone").await?;
+        let stream = iface_proxy.receive_signal("ScanDone").await?;
 
-        if self.get_interface_prop::<bool>("Scanning").await? {
+        if get_prop_from_proxy::<bool>(&iface_proxy, "Scanning").await? {
             return Ok(Some(stream));
         }
 
-        let mut dict: HashMap<String, OwnedVariant> = HashMap::new();
-        dict.insert("Type".to_string(), Variant::new("active").try_to_owned()?);
-        let proxy = self.active_interface_proxy().await?;
-        proxy.call::<_, _, ()>("Scan", &dict).await?;
+        let mut dict: HashMap<&str, OwnedVariant> = HashMap::new();
+        dict.insert("Type", Variant::new("active").try_to_owned()?);
+        iface_proxy.call::<_, _, ()>("Scan", &dict).await?;
 
         Ok(Some(stream))
     }
@@ -70,27 +65,63 @@ impl WifiBackend for WpaSupplicant {
         saved: &[NetworkProfile],
         show_hidden: bool,
     ) -> Result<Vec<NetworkSummary>, ManndError> {
-        let known_ids = self.known_identities(saved).await;
-        let connected = self.connected_identity(saved).await;
+        let mut iface_props =
+            get_all_props(&self.conn, WPA_SERVICE, self.active_path()?, WPA_IFACE).await?;
 
-        let mut by_id: HashMap<NetworkId, (NetworkSummary, u16)> = HashMap::default();
-        for bss in self
-            .get_interface_prop::<Vec<OwnedObjectPath>>("BSSs")
-            .await?
-        {
-            let (mut info, freq) = self.get_bss_info(bss).await?;
+        let bss_paths =
+            take_prop::<Vec<OwnedObjectPath>>(&mut iface_props, "BSSs").unwrap_or_default();
+        let net_paths =
+            take_prop::<Vec<OwnedObjectPath>>(&mut iface_props, "Networks").unwrap_or_default();
+        let current_net = take_prop::<OwnedObjectPath>(&mut iface_props, "CurrentNetwork")
+            .filter(|p| p.as_str() != "/");
+        let current_bss = take_prop::<OwnedObjectPath>(&mut iface_props, "CurrentBSS")
+            .filter(|p| p.as_str() != "/");
 
+        let registered = self.registered_networks(&net_paths).await;
+        let mut known_ids: HashSet<NetworkId> = saved.iter().map(|p| p.id.clone()).collect();
+        for (_, id) in &registered {
+            known_ids.insert(id.clone());
+        }
+
+        let connected_id = current_net.and_then(|net_path| {
+            let id = registered
+                .iter()
+                .find(|(p, _)| *p == net_path)
+                .map(|(_, id)| id.clone())?;
+            Some(
+                saved
+                    .iter()
+                    .find(|p| p.id.ssid == id.ssid && p.id.security == id.security)
+                    .map_or(id, |p| p.id.clone()),
+            )
+        });
+
+        let mut by_id: HashMap<NetworkId, NetworkSummary> = HashMap::default();
+        for bss_path in bss_paths {
+            let mut props =
+                match get_all_props(&self.conn, WPA_SERVICE, &bss_path, WPA_BSS_IFACE).await {
+                    Ok(props) => props,
+                    // A BSS can disappear between reading BSSs and querying its properties.
+                    Err(ManndError::Zbus(zbus::Error::MethodError(name, _, _)))
+                        if name.as_str() == "org.freedesktop.DBus.Error.UnknownObject" =>
+                    {
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+
+            let Some(mut info) = Self::bss_summary_from_props(&mut props) else {
+                continue;
+            };
             if !show_hidden
                 && (info.id.ssid.is_empty() || info.id.ssid.as_bytes().iter().all(|&v| v == 0))
             {
                 continue;
             }
 
-            let is_connected = connected
-                .as_ref()
-                .is_some_and(|conn| conn.bssid.is_some() && conn.bssid == info.seen_bssid);
-            if is_connected && let Some(conn) = &connected {
-                info.id = conn.id.clone();
+            let is_connected = current_bss.as_ref() == Some(&bss_path);
+            if is_connected && let Some(conn_id) = &connected_id {
+                info.id = conn_id.clone();
             }
 
             if known_ids.contains(&info.id) || is_connected {
@@ -100,43 +131,45 @@ impl WifiBackend for WpaSupplicant {
                 info.flags |= NetworkFlags::CONNECTED;
             }
 
-            Self::merge_summary(&mut by_id, info, freq);
+            merge_summary(&mut by_id, info);
         }
 
         // Known identities stay listed even when no matching BSS is nearby.
         for id in known_ids {
-            by_id.entry(id.clone()).or_insert_with(|| {
-                (
-                    NetworkSummary {
-                        id,
-                        flags: NetworkFlags::KNOWN,
-                        signal_dbm: None,
-                        seen_bssid: None,
-                        freq_mhz: None,
-                    },
-                    0,
-                )
+            by_id.entry(id.clone()).or_insert_with(|| NetworkSummary {
+                id,
+                flags: NetworkFlags::KNOWN,
+                signal_dbm: None,
+                seen_bssid: None,
+                freq_mhz: None,
             });
         }
 
-        if let Some(conn) = connected
-            && let Some((summary, _)) = by_id.get_mut(&conn.id)
+        if let Some(conn_id) = connected_id
+            && let Some(summary) = by_id.get_mut(&conn_id)
         {
             summary.flags |= NetworkFlags::KNOWN | NetworkFlags::CONNECTED;
         }
 
-        Ok(by_id.into_values().map(|(n, _)| n).collect())
+        Ok(by_id.into_values().collect())
     }
 
     #[instrument(err, skip_all)]
     async fn connect_network(&self, profile: &NetworkProfile) -> Result<(), ManndError> {
         let path = self.add_network(profile).await?;
-
         if let Err(err) = self.select_and_wait_connected(&path).await {
-            let _ = self.remove_network_path(&path).await;
+            if let Ok(iface) = proxy(
+                &self.conn,
+                WPA_SERVICE,
+                self.active_path()?.as_ref(),
+                WPA_IFACE,
+            )
+            .await
+            {
+                let _ = iface.call::<_, _, ()>("RemoveNetwork", &path).await;
+            }
             return Err(err);
         }
-
         Ok(())
     }
 
@@ -150,21 +183,23 @@ impl WifiBackend for WpaSupplicant {
             return Err(ManndError::UnsupportedSecurity(id.security));
         }
 
-        let network_paths = self
-            .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
-            .await?;
-
-        let mut net_path = None;
-        for path in network_paths {
-            if self.known_network_id(&path).await.as_ref() == Some(id) {
-                net_path = Some(path);
-                break;
-            }
-        }
+        let iface = proxy(
+            &self.conn,
+            WPA_SERVICE,
+            self.active_path()?.as_ref(),
+            WPA_IFACE,
+        )
+        .await?;
+        let net_paths: Vec<OwnedObjectPath> = get_prop_from_proxy(&iface, "Networks").await?;
+        let net_path = self
+            .registered_networks(&net_paths)
+            .await
+            .into_iter()
+            .find_map(|(path, net_id)| (net_id == *id).then_some(path));
 
         let path = match net_path {
             Some(path) => path,
-            // The supplicant may have been restarted and lost the profile.
+            // The supplicant may have restarted and lost its in-memory network block.
             None => match saved {
                 Some(profile) => self.add_network(profile).await?,
                 None => return Err(ManndError::NetworkNotFound),
@@ -175,33 +210,35 @@ impl WifiBackend for WpaSupplicant {
     }
 
     async fn disconnect(&self) -> Result<(), ManndError> {
-        self.call_interface_method_noreply("Disconnect", &())
-            .await?;
+        let iface = proxy(
+            &self.conn,
+            WPA_SERVICE,
+            self.active_path()?.as_ref(),
+            WPA_IFACE,
+        )
+        .await?;
+        iface.call_noreply("Disconnect", &()).await?;
         Ok(())
     }
 
     #[instrument(err, skip_all)]
     async fn forget_network(&self, id: &NetworkId) -> Result<(), ManndError> {
-        let known = self
-            .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
-            .await?;
-
-        for net_path in known {
-            let matches = self
-                .known_network_id(&net_path)
-                .await
-                .is_some_and(|known_id| known_id == *id);
-            if matches {
-                self.call_interface_method_noreply("RemoveNetwork", net_path)
-                    .await?;
+        let iface = proxy(
+            &self.conn,
+            WPA_SERVICE,
+            self.active_path()?.as_ref(),
+            WPA_IFACE,
+        )
+        .await?;
+        let net_paths: Vec<OwnedObjectPath> = get_prop_from_proxy(&iface, "Networks").await?;
+        for (net_path, net_id) in self.registered_networks(&net_paths).await {
+            if net_id == *id {
+                iface.call_noreply("RemoveNetwork", &net_path).await?;
             }
         }
-
         Ok(())
     }
 }
-
-// ── Public API ───────────────────────────────────────────────────────────────
 
 impl WpaSupplicant {
     #[instrument(err, skip(conn, config))]
@@ -210,23 +247,19 @@ impl WpaSupplicant {
         config: &WifiConfig,
         conn: Connection,
     ) -> Result<Self, ManndError> {
-        let service = String::from("fi.w1.wpa_supplicant1");
-        let path = String::from("/fi/w1/wpa_supplicant1");
-
         let mut wpa = Self {
             active_interface: None,
-            service,
-            path,
             conn,
         };
-
-        wpa.pick_active_interface(
+        let managed = wpa.managed_interfaces().await?;
+        for iface in &managed {
+            wpa.apply_global_policy_on(&iface.path, config).await?;
+        }
+        wpa.active_interface = pick_interface(
+            managed,
             config.general.preferred_interface.as_deref(),
             preferred_iface,
-        )
-        .await?;
-        wpa.apply_global_policy(config).await?;
-
+        );
         Ok(wpa)
     }
 
@@ -234,36 +267,27 @@ impl WpaSupplicant {
         self.active_interface.as_ref().map(|m| m.name.as_str())
     }
 
-    /// Returns every known interface (both managed by `wpa_supplicant` and
-    /// unmanaged physical interfaces).  The result is used by the TUI to
-    /// let the user add/remove interfaces
     #[instrument(err, skip(self))]
     pub async fn get_interfaces(&self) -> Result<Vec<WpaInterface>, ManndError> {
         let phys_interfaces = list_interfaces();
-        let iface_paths = self.get_managed_interface_paths().await?;
+        let mut managed_by_name: HashMap<String, ManagedInterface> = self
+            .managed_interfaces()
+            .await?
+            .into_iter()
+            .map(|m| (m.name.clone(), m))
+            .collect();
 
-        let mut managed_by_name: HashMap<String, ManagedInterface> = HashMap::new();
-        for path in iface_paths {
-            let iface_proxy = self.get_interface_proxy(path.clone()).await?;
-            let ifname: String = get_prop_from_proxy(&iface_proxy, "Ifname").await?;
-            managed_by_name.insert(ifname.clone(), ManagedInterface::new(ifname, path));
-        }
-
-        let mut result: Vec<WpaInterface> = Vec::new();
-
-        for phy in &phys_interfaces {
-            if let Some(managed) = managed_by_name.remove(phy) {
+        let mut result = Vec::new();
+        for phy in phys_interfaces {
+            if let Some(managed) = managed_by_name.remove(&phy) {
                 result.push(WpaInterface::Managed(managed));
             } else {
-                result.push(WpaInterface::Unmanaged(phy.clone()));
+                result.push(WpaInterface::Unmanaged(phy));
             }
         }
-
-        // any managed interfaces not in the physical list still appear
-        for (_name, managed) in managed_by_name {
+        for managed in managed_by_name.into_values() {
             result.push(WpaInterface::Managed(managed));
         }
-
         Ok(result)
     }
 
@@ -273,10 +297,13 @@ impl WpaSupplicant {
         ifname: &str,
         config: &WifiConfig,
     ) -> Result<(), ManndError> {
-        let managed = self.create_interface_on_dbus(ifname).await?;
-        let proxy = self.get_interface_proxy(managed.path.clone()).await?;
-        self.apply_global_policy_on_proxy(&proxy, config).await?;
-        self.active_interface = Some(managed);
+        let mut body: HashMap<&str, Variant<'_>> = HashMap::new();
+        body.insert("Ifname", Variant::from(ifname));
+
+        let root = proxy(&self.conn, WPA_SERVICE, WPA_ROOT_PATH, WPA_SERVICE).await?;
+        let path: OwnedObjectPath = root.call("CreateInterface", &body).await?;
+        self.apply_global_policy_on(&path, config).await?;
+        self.active_interface = Some(ManagedInterface::new(ifname.to_owned(), path));
         Ok(())
     }
 
@@ -286,96 +313,109 @@ impl WpaSupplicant {
         ifname: &str,
         config: &WifiConfig,
     ) -> Result<(), ManndError> {
-        let ifaces = self.get_interfaces().await?;
-
-        let Some(target) = ifaces.iter().find_map(|i| match i {
-            WpaInterface::Managed(m) if m.name == ifname => Some(m.clone()),
-            _ => None,
-        }) else {
+        let managed = self.managed_interfaces().await?;
+        let Some(target) = managed.iter().find(|m| m.name == ifname) else {
             return Err(ManndError::OperationFailed(format!(
                 "WPA interface '{ifname}' could not be found"
             )));
         };
 
-        let root_proxy = self.root_proxy().await?;
-        root_proxy
-            .call_noreply("RemoveInterface", &(target.path.clone()))
-            .await?;
+        let root = proxy(&self.conn, WPA_SERVICE, WPA_ROOT_PATH, WPA_SERVICE).await?;
+        root.call_noreply("RemoveInterface", &target.path).await?;
 
-        let was_active = self
+        if self
             .active_interface
             .as_ref()
-            .is_some_and(|a| a.name == ifname);
-
-        if was_active {
-            self.pick_active_interface(config.general.preferred_interface.as_deref(), None)
-                .await?;
+            .is_some_and(|a| a.name == ifname)
+        {
+            let remaining = managed.into_iter().filter(|m| m.name != ifname).collect();
+            self.active_interface = pick_interface(
+                remaining,
+                config.general.preferred_interface.as_deref(),
+                None,
+            );
         }
-
         Ok(())
     }
-}
 
-// helpers
-impl WpaSupplicant {
-    /// Queries D-Bus for the list of managed interface object paths.
-    async fn get_managed_interface_paths(&self) -> Result<Vec<OwnedObjectPath>, ManndError> {
-        let proxy = self.root_proxy().await?;
-        get_prop_from_proxy::<Vec<OwnedObjectPath>>(&proxy, "Interfaces").await
+    fn active_path(&self) -> Result<&OwnedObjectPath, ManndError> {
+        self.active_interface
+            .as_ref()
+            .map(|m| &m.path)
+            .ok_or_else(|| ManndError::OperationFailed("wpa_supplicant has no interfaces".into()))
     }
 
-    /// Builds a proxy for the `wpa_supplicant` root service object.
-    async fn root_proxy(&self) -> Result<Proxy<'_>, ManndError> {
-        Ok(Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            self.path.clone(),
-            self.service.clone(),
-        )
-        .await?)
+    async fn managed_interfaces(&self) -> Result<Vec<ManagedInterface>, ManndError> {
+        let root = proxy(&self.conn, WPA_SERVICE, WPA_ROOT_PATH, WPA_SERVICE).await?;
+        let paths: Vec<OwnedObjectPath> = get_prop_from_proxy(&root, "Interfaces").await?;
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            let iface = proxy(&self.conn, WPA_SERVICE, path.as_ref(), WPA_IFACE).await?;
+            let name: String = get_prop_from_proxy(&iface, "Ifname").await?;
+            out.push(ManagedInterface::new(name, path));
+        }
+        Ok(out)
     }
 
-    async fn active_interface_proxy(&self) -> Result<Proxy<'_>, ManndError> {
-        let Some(interface) = &self.active_interface else {
-            return Err(ManndError::OperationFailed(
-                "wpa_supplicant has no interfaces".into(),
-            ));
+    async fn registered_networks(
+        &self,
+        paths: &[OwnedObjectPath],
+    ) -> Vec<(OwnedObjectPath, NetworkId)> {
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            match self.network_properties(path).await {
+                Ok(props) => {
+                    if let Some(id) = Self::identity_from_properties(&props) {
+                        out.push((path.clone(), id));
+                    }
+                }
+                Err(e) => tracing::warn!("Could not read network properties: {e}"),
+            }
+        }
+        out
+    }
+
+    async fn network_properties(
+        &self,
+        path: &OwnedObjectPath,
+    ) -> Result<HashMap<String, OwnedVariant>, ManndError> {
+        let net = proxy(&self.conn, WPA_SERVICE, path.as_ref(), WPA_NET_IFACE).await?;
+        get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&net, "Properties").await
+    }
+
+    async fn apply_global_policy_on(
+        &self,
+        path: &OwnedObjectPath,
+        config: &WifiConfig,
+    ) -> Result<(), ManndError> {
+        let iface = proxy(&self.conn, WPA_SERVICE, path.as_ref(), WPA_IFACE).await?;
+        if let Some(country) = &config.general.country {
+            iface.set_property("Country", country.clone()).await?;
+        }
+        iface
+            .set_property("FastReauth", config.wpa.fast_reauth)
+            .await?;
+        if let Some(scan_interval) = config.wpa.scan_interval_sec {
+            let interval_i32 = i32::try_from(scan_interval).map_err(|_| {
+                ManndError::InvalidPropertyFormat(format!(
+                    "scan_interval_sec out of range: {scan_interval}"
+                ))
+            })?;
+            iface.set_property("ScanInterval", interval_i32).await?;
+        }
+        let autoscan = match &config.wpa.autoscan {
+            WpaAutoscan::Disabled => String::new(),
+            WpaAutoscan::Exponential { base, limit } => format!("exponential:{base}:{limit}"),
+            WpaAutoscan::Periodic { interval } => format!("periodic:{interval}"),
         };
-
-        Ok(Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            interface.path.clone(),
-            "fi.w1.wpa_supplicant1.Interface",
-        )
-        .await?)
-    }
-
-    async fn active_interface_props_proxy(&self) -> Result<Proxy<'_>, ManndError> {
-        let Some(interface) = &self.active_interface else {
-            return Err(ManndError::OperationFailed(
-                "wpa_supplicant has no interfaces".into(),
-            ));
-        };
-
-        Ok(Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            interface.path.clone(),
-            "org.freedesktop.DBus.Properties",
-        )
-        .await?)
-    }
-
-    async fn remove_network_path(&self, path: &OwnedObjectPath) -> Result<(), ManndError> {
-        let proxy = self.active_interface_proxy().await?;
-        proxy.call::<_, _, ()>("RemoveNetwork", path).await?;
+        iface.call_noreply("AutoScan", &autoscan).await?;
         Ok(())
     }
 
     async fn select_and_wait_connected(&self, path: &OwnedObjectPath) -> Result<(), ManndError> {
-        let iface_proxy = self.active_interface_proxy().await?;
-        let props_proxy = self.active_interface_props_proxy().await?;
+        let active_path = self.active_path()?;
+        let iface_proxy = proxy(&self.conn, WPA_SERVICE, active_path.as_ref(), WPA_IFACE).await?;
+        let props_proxy = proxy(&self.conn, WPA_SERVICE, active_path.as_ref(), PROPS_IFACE).await?;
 
         // Subscribe before SelectNetwork so fast transitions aren't missed.
         let mut signal = props_proxy.receive_signal("PropertiesChanged").await?;
@@ -405,7 +445,7 @@ impl WpaSupplicant {
                 else {
                     continue;
                 };
-                if iface != "fi.w1.wpa_supplicant1.Interface" {
+                if iface != WPA_IFACE {
                     continue;
                 }
 
@@ -452,21 +492,24 @@ impl WpaSupplicant {
         }
     }
 
-    async fn is_connected(&self) -> Result<(bool, OwnedObjectPath), ManndError> {
-        let cur_network = self
-            .get_interface_prop::<OwnedObjectPath>("CurrentNetwork")
-            .await?;
+    fn bss_summary_from_props(props: &mut HashMap<String, OwnedVariant>) -> Option<NetworkSummary> {
+        let bssid_bytes = take_prop::<Vec<u8>>(props, "BSSID")?;
+        let ssid_bytes = take_prop::<Vec<u8>>(props, "SSID")?;
+        let freq = take_prop::<u16>(props, "Frequency")?;
+        let privacy = take_prop::<bool>(props, "Privacy")?;
+        let signal_dbm = take_prop::<i16>(props, "Signal");
+        let wpa = take_prop::<HashMap<String, OwnedVariant>>(props, "WPA").unwrap_or_default();
+        let rsn = take_prop::<HashMap<String, OwnedVariant>>(props, "RSN").unwrap_or_default();
 
-        let is_conn = cur_network.ne(&OwnedObjectPath::from(ObjectPath::from_str_unchecked("/")));
-        Ok((is_conn, cur_network))
-    }
-
-    async fn network_properties(
-        &self,
-        path: &OwnedObjectPath,
-    ) -> Result<HashMap<String, OwnedVariant>, ManndError> {
-        let proxy = self.get_network_proxy(path.clone()).await?;
-        get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "Properties").await
+        let ssid = String::from_utf8_lossy(&ssid_bytes).into_owned();
+        let security = Self::classify_bss_security(privacy, &wpa, &rsn);
+        Some(NetworkSummary {
+            id: NetworkId::new(ssid, security),
+            flags: NetworkFlags::NEARBY,
+            signal_dbm,
+            seen_bssid: Some(wpa_bssid_to_string(&bssid_bytes)),
+            freq_mhz: Some(freq),
+        })
     }
 
     fn identity_from_properties(properties: &HashMap<String, OwnedVariant>) -> Option<NetworkId> {
@@ -499,242 +542,6 @@ impl WpaSupplicant {
             return SecurityKind::Open;
         }
         Self::classify_key_mgmt_tokens(&tokens)
-    }
-
-    /// Identities saved by the app plus profiles already registered in the supplicant.
-    async fn known_identities(&self, saved: &[NetworkProfile]) -> HashSet<NetworkId> {
-        let mut ids: HashSet<NetworkId> = saved.iter().map(|p| p.id.clone()).collect();
-
-        let paths = match self
-            .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
-            .await
-        {
-            Ok(paths) => paths,
-            Err(e) => {
-                tracing::warn!("Could not read supplicant networks: {e}");
-                return ids;
-            }
-        };
-
-        for path in paths {
-            match self.network_properties(&path).await {
-                Ok(props) => {
-                    if let Some(id) = Self::identity_from_properties(&props) {
-                        ids.insert(id);
-                    }
-                }
-                Err(e) => tracing::warn!("Could not read network properties: {e}"),
-            }
-        }
-        ids
-    }
-
-    /// Identity of the completed connection together with the BSSID in use, if known.
-    async fn connected_identity(&self, saved: &[NetworkProfile]) -> Option<ConnectedNetwork> {
-        let (is_conn, path) = match self.is_connected().await {
-            Ok(res) => res,
-            Err(e) => {
-                tracing::warn!("Could not determine the current network: {e}");
-                return None;
-            }
-        };
-        if !is_conn {
-            return None;
-        }
-
-        let properties = self.network_properties(&path).await.ok()?;
-        let id = Self::identity_from_properties(&properties)?;
-        let id = saved
-            .iter()
-            .find(|p| p.id.ssid == id.ssid && p.id.security == id.security)
-            .map_or(id, |p| p.id.clone());
-
-        let bssid = match self
-            .get_interface_prop::<OwnedObjectPath>("CurrentBSS")
-            .await
-        {
-            Ok(bss_path)
-                if bss_path != OwnedObjectPath::from(ObjectPath::from_str_unchecked("/")) =>
-            {
-                let proxy = Proxy::new(
-                    &self.conn,
-                    self.service.clone(),
-                    bss_path,
-                    "fi.w1.wpa_supplicant1.BSS",
-                )
-                .await
-                .ok()?;
-                get_prop_from_proxy::<Vec<u8>>(&proxy, "BSSID")
-                    .await
-                    .ok()
-                    .map(wpa_bssid_to_string)
-                    .map(|bssid| bssid.to_ascii_lowercase())
-            }
-            _ => None,
-        };
-
-        Some(ConnectedNetwork { id, bssid })
-    }
-
-    /// Merges a BSS into `by_id`, keeping the connected entry or the strongest signal.
-    fn merge_summary(
-        by_id: &mut HashMap<NetworkId, (NetworkSummary, u16)>,
-        info: NetworkSummary,
-        freq: u16,
-    ) {
-        match by_id.entry(info.id.clone()) {
-            std::collections::hash_map::Entry::Occupied(mut occupied) => {
-                let (current, current_freq) = occupied.get_mut();
-                let connected = info.flags.contains(NetworkFlags::CONNECTED);
-                if connected
-                    || (!current.flags.contains(NetworkFlags::CONNECTED) && freq > *current_freq)
-                {
-                    let flags = current.flags | info.flags;
-                    *current = NetworkSummary { flags, ..info };
-                    *current_freq = freq;
-                } else {
-                    current.flags |= info.flags;
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                vacant.insert((info, freq));
-            }
-        }
-    }
-
-    async fn known_network_id(&self, path: &OwnedObjectPath) -> Option<NetworkId> {
-        self.network_properties(path)
-            .await
-            .ok()
-            .and_then(|props| Self::identity_from_properties(&props))
-    }
-
-    async fn pick_active_interface(
-        &mut self,
-        config_pref: Option<&str>,
-        saved_pref: Option<&str>,
-    ) -> Result<(), ManndError> {
-        let iface_paths = self.get_managed_interface_paths().await?;
-
-        let mut by_name: HashMap<String, ManagedInterface> = HashMap::new();
-        for path in iface_paths {
-            let proxy = self.get_interface_proxy(path.clone()).await?;
-            let ifname: String = get_prop_from_proxy(&proxy, "Ifname").await?;
-            by_name.insert(ifname.clone(), ManagedInterface::new(ifname, path));
-        }
-
-        self.active_interface = [config_pref, saved_pref]
-            .into_iter()
-            .flatten()
-            .find_map(|name| by_name.remove(name))
-            .or_else(|| by_name.into_values().next());
-
-        Ok(())
-    }
-
-    #[instrument(err, skip(self, config))]
-    async fn apply_global_policy(&self, config: &WifiConfig) -> Result<(), ManndError> {
-        let iface_paths = self.get_managed_interface_paths().await?;
-        for path in iface_paths {
-            let proxy = self.get_interface_proxy(path).await?;
-            self.apply_global_policy_on_proxy(&proxy, config).await?;
-        }
-        Ok(())
-    }
-
-    async fn apply_global_policy_on_proxy(
-        &self,
-        proxy: &Proxy<'_>,
-        config: &WifiConfig,
-    ) -> Result<(), ManndError> {
-        if let Some(country) = &config.general.country {
-            proxy.set_property("Country", country.clone()).await?;
-        }
-
-        proxy
-            .set_property("FastReauth", config.wpa.fast_reauth)
-            .await?;
-
-        if let Some(scan_interval) = config.wpa.scan_interval_sec {
-            let interval_i32 = i32::try_from(scan_interval).map_err(|_| {
-                ManndError::InvalidPropertyFormat(format!(
-                    "scan_interval_sec out of range: {scan_interval}"
-                ))
-            })?;
-            proxy.set_property("ScanInterval", interval_i32).await?;
-        }
-
-        let autoscan_type = match &config.wpa.autoscan {
-            WpaAutoscan::Disabled => String::new(),
-            WpaAutoscan::Exponential { base, limit } => format!("exponential:{base}:{limit}"),
-            WpaAutoscan::Periodic { interval } => format!("periodic:{interval}"),
-        };
-        proxy.call_noreply("AutoScan", &autoscan_type).await?;
-
-        Ok(())
-    }
-
-    #[instrument(err, skip(self))]
-    async fn call_interface_method_noreply<T>(
-        &self,
-        method_name: &'static str,
-        body: T,
-    ) -> Result<(), ManndError>
-    where
-        T: serde::ser::Serialize + DynamicType + Debug + Send + Sync,
-    {
-        let proxy = self.active_interface_proxy().await?;
-        proxy.call_noreply(method_name, &body).await?;
-        Ok(())
-    }
-
-    async fn create_interface_on_dbus(&self, ifname: &str) -> Result<ManagedInterface, ManndError> {
-        let mut body: HashMap<String, Variant> = HashMap::new();
-        body.insert("Ifname".into(), Variant::from(ifname));
-
-        let proxy = self.root_proxy().await?;
-        let interface_path: OwnedObjectPath = proxy.call("CreateInterface", &body).await?;
-        Ok(ManagedInterface::new(ifname.into(), interface_path))
-    }
-
-    /// Used for nearby networks that may not have been connected to yet
-    #[instrument(err, skip(self))]
-    async fn get_bss_info(
-        &self,
-        bss_path: OwnedObjectPath,
-    ) -> Result<(NetworkSummary, u16), ManndError> {
-        let proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            bss_path,
-            "fi.w1.wpa_supplicant1.BSS",
-        )
-        .await?;
-
-        let bssid = get_prop_from_proxy::<Vec<u8>>(&proxy, "BSSID").await?;
-        let bssid = wpa_bssid_to_string(bssid);
-        let ssid_vec = get_prop_from_proxy::<Vec<u8>>(&proxy, "SSID").await?;
-        let ssid = String::from_utf8_lossy(&ssid_vec).to_string();
-
-        let signal_dbm = get_prop_from_proxy::<i16>(&proxy, "Signal").await.ok();
-        let freq = get_prop_from_proxy::<u16>(&proxy, "Frequency").await?;
-
-        let privacy = get_prop_from_proxy::<bool>(&proxy, "Privacy").await?;
-        let wpa = get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "WPA")
-            .await
-            .unwrap_or_default();
-        let rsn = get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "RSN").await?;
-        let security = Self::classify_bss_security(privacy, &wpa, &rsn);
-
-        let info = NetworkSummary {
-            id: NetworkId::new(ssid, security),
-            flags: NetworkFlags::NEARBY,
-            signal_dbm,
-            seen_bssid: Some(bssid),
-            freq_mhz: Some(freq),
-        };
-
-        Ok((info, freq))
     }
 
     fn extract_key_mgmt(ie: &HashMap<String, OwnedVariant>) -> Option<Vec<String>> {
@@ -800,62 +607,11 @@ impl WpaSupplicant {
         tokens.extend(wpa_tokens);
         Self::classify_key_mgmt_tokens(&tokens)
     }
-}
-
-// Proxy & property utilities
-
-impl WpaSupplicant {
-    #[instrument(err)]
-    async fn get_interface_prop<T>(&self, prop: &'static str) -> Result<T, ManndError>
-    where
-        T: DeserializeOwned + Type,
-    {
-        let proxy = self.active_interface_proxy().await?;
-        get_prop_from_proxy::<T>(&proxy, prop).await
-    }
-
-    #[instrument(err, skip(self))]
-    async fn get_interface_signal<'a, M>(
-        &self,
-        signal_name: M,
-    ) -> Result<SignalStream<'a>, ManndError>
-    where
-        M: TryInto<MemberName<'a>> + Debug,
-        M::Error: Into<zbus::Error>,
-    {
-        let proxy = self.active_interface_proxy().await?;
-        let stream = proxy.receive_signal(signal_name).await?;
-        Ok(stream)
-    }
-
-    async fn get_interface_proxy(
-        &self,
-        iface_path: OwnedObjectPath,
-    ) -> Result<Proxy<'_>, ManndError> {
-        Ok(Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            iface_path,
-            "fi.w1.wpa_supplicant1.Interface",
-        )
-        .await?)
-    }
-
-    async fn get_network_proxy(&self, net_path: OwnedObjectPath) -> Result<Proxy<'_>, ManndError> {
-        Ok(Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            net_path,
-            "fi.w1.wpa_supplicant1.Network",
-        )
-        .await?)
-    }
 
     fn build_add_network_body(
         profile: &NetworkProfile,
     ) -> Result<HashMap<String, OwnedVariant>, ManndError> {
         let mut body = HashMap::new();
-
         body.insert(
             "ssid".into(),
             Variant::new(profile.id.ssid.as_str()).try_to_owned()?,
@@ -864,7 +620,6 @@ impl WpaSupplicant {
         if let Some(bssid) = &profile.id.pinned_bssid {
             body.insert("bssid".into(), Variant::new(bssid.as_str()).try_to_owned()?);
         }
-
         if profile.options.hidden {
             body.insert("scan_ssid".into(), Variant::new(1_i32).try_to_owned()?);
         }
@@ -876,16 +631,12 @@ impl WpaSupplicant {
             (SecurityKind::Owe, _) => {
                 body.insert("key_mgmt".into(), Variant::new("OWE").try_to_owned()?);
             }
-            (SecurityKind::Wpa2, WifiCredentials::Passphrase(passphrase)) => {
+            (
+                SecurityKind::Wpa2,
+                WifiCredentials::Passphrase(secret) | WifiCredentials::PskHex(secret),
+            ) => {
                 body.insert("key_mgmt".into(), Variant::new("WPA-PSK").try_to_owned()?);
-                body.insert(
-                    "psk".into(),
-                    Variant::new(passphrase.expose()).try_to_owned()?,
-                );
-            }
-            (SecurityKind::Wpa2, WifiCredentials::PskHex(psk_hex)) => {
-                body.insert("key_mgmt".into(), Variant::new("WPA-PSK").try_to_owned()?);
-                body.insert("psk".into(), Variant::new(psk_hex.expose()).try_to_owned()?);
+                body.insert("psk".into(), Variant::new(secret.expose()).try_to_owned()?);
             }
             (SecurityKind::Wpa3Sae, WifiCredentials::Passphrase(password)) => {
                 body.insert("key_mgmt".into(), Variant::new("SAE").try_to_owned()?);
@@ -925,20 +676,32 @@ impl WpaSupplicant {
     #[instrument(err, skip_all)]
     async fn add_network(&self, profile: &NetworkProfile) -> Result<OwnedObjectPath, ManndError> {
         validate_profile(profile)?;
-
-        if self.active_interface.is_none() {
-            return Err(ManndError::OperationFailed(
-                "wpa_supplicant has no interfaces".into(),
-            ));
-        }
-
+        let active_path = self.active_path()?;
         let body = Self::build_add_network_body(profile)?;
-
-        let proxy = self.active_interface_proxy().await?;
-        let network_path: OwnedObjectPath = proxy.call("AddNetwork", &body).await?;
-
-        Ok(network_path)
+        let iface = proxy(&self.conn, WPA_SERVICE, active_path.as_ref(), WPA_IFACE).await?;
+        Ok(iface.call("AddNetwork", &body).await?)
     }
+}
+
+fn take_prop<T: TryFrom<OwnedVariant>>(
+    props: &mut HashMap<String, OwnedVariant>,
+    key: &str,
+) -> Option<T> {
+    props.remove(key).and_then(|v| T::try_from(v).ok())
+}
+
+fn pick_interface(
+    managed: Vec<ManagedInterface>,
+    config_pref: Option<&str>,
+    saved_pref: Option<&str>,
+) -> Option<ManagedInterface> {
+    let mut by_name: HashMap<String, ManagedInterface> =
+        managed.into_iter().map(|m| (m.name.clone(), m)).collect();
+    [config_pref, saved_pref]
+        .into_iter()
+        .flatten()
+        .find_map(|name| by_name.remove(name))
+        .or_else(|| by_name.into_values().next())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1014,8 +777,6 @@ impl WpaConnectTracker {
     }
 }
 
-// public types (used by TUI / messages)
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ManagedInterface {
     pub name: String,
@@ -1035,7 +796,6 @@ pub enum WpaInterface {
 }
 
 impl WpaInterface {
-    #[must_use]
     pub fn name(&self) -> &str {
         match self {
             Self::Managed(interface) => &interface.name,
@@ -1043,7 +803,6 @@ impl WpaInterface {
         }
     }
 
-    #[must_use]
     pub const fn is_managed(&self) -> bool {
         matches!(self, Self::Managed(_))
     }

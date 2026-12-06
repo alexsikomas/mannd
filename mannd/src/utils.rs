@@ -49,16 +49,6 @@ pub fn setup_logging(
         .map_err(|e| ManndError::OperationFailed(e.to_string()))
 }
 
-#[must_use]
-pub fn ssid_to_hex(ssid: &str) -> String {
-    let bytes = ssid.as_bytes();
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        write!(s, "{b:02x}").unwrap();
-    }
-    s
-}
-
 #[instrument(err)]
 pub(crate) fn get_index(interface: &str) -> Result<u32, ManndError> {
     let name = CString::new(interface)
@@ -123,15 +113,17 @@ pub fn validate_credentials(
         (SecurityKind::Open | SecurityKind::Owe, _) => Err(ManndError::InvalidPropertyFormat(
             "Open/OWE networks do not take credentials".to_string(),
         )),
-        (SecurityKind::Wpa2, WifiCredentials::Passphrase(passphrase)) => {
+        (
+            SecurityKind::Wpa2 | SecurityKind::Wpa3Transition,
+            WifiCredentials::Passphrase(passphrase),
+        ) => {
             let pass = passphrase.expose();
-            let len = pass.len();
-            if !(8..=63).contains(&len) {
+            if !(8..=63).contains(&pass.len()) {
                 return Err(ManndError::PasswordLength);
             }
             if !pass.is_ascii() {
                 return Err(ManndError::InvalidPropertyFormat(
-                    "WPA2 passphrase must be ASCII (8-63 chars)".to_string(),
+                    "WPA passphrase must be ASCII (8-63 chars)".to_string(),
                 ));
             }
             Ok(())
@@ -150,19 +142,6 @@ pub fn validate_credentials(
             if password.is_empty() {
                 return Err(ManndError::InvalidPropertyFormat(
                     "WPA3 SAE password cannot be empty".to_string(),
-                ));
-            }
-            Ok(())
-        }
-        (SecurityKind::Wpa3Transition, WifiCredentials::Passphrase(password)) => {
-            let pass = password.expose();
-            let len = pass.len();
-            if !(8..=63).contains(&len) {
-                return Err(ManndError::PasswordLength);
-            }
-            if !pass.is_ascii() {
-                return Err(ManndError::InvalidPropertyFormat(
-                    "WPA3 transition password must be ASCII (8-63 chars)".to_string(),
                 ));
             }
             Ok(())
@@ -192,7 +171,7 @@ pub fn validate_mac_addr(value: &str, field: &str) -> Result<(), ManndError> {
 }
 
 #[must_use]
-pub fn wpa_bssid_to_string(bssid: Vec<u8>) -> String {
+pub fn wpa_bssid_to_string(bssid: &[u8]) -> String {
     let mut s = String::with_capacity(17); // 12 hex + 5 colons
     for (i, &byte) in bssid.iter().enumerate() {
         if i > 0 {

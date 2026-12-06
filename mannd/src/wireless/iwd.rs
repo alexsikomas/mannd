@@ -1,54 +1,55 @@
-// Dbus api: https://git.kernel.org/pub/scm/network/wireless/iwd.git/tree/doc
+// D-Bus API: https://git.kernel.org/pub/scm/network/wireless/iwd.git/tree/doc
 use futures::StreamExt;
-use std::{collections::HashMap, fmt::Debug, sync::Arc, time::Duration};
-use tokio::{
-    sync::RwLock,
-    time::{Instant, timeout},
-};
-
+use std::{collections::HashMap, time::Duration};
+use tokio::time::{Instant, timeout};
 use tracing::{info, instrument};
 use zbus::{
-    Connection, ObjectPath, OwnedObjectPath, OwnedVariant, Proxy, fdo::ObjectManagerProxy,
+    Connection, ObjectPath, OwnedObjectPath, OwnedVariant, fdo::ObjectManagerProxy,
     proxy::SignalStream,
 };
 
 use crate::{
     error::ManndError,
-    store::{NetworkId, NetworkProfile, NetworkSummary, Secret, SecurityKind, WifiCredentials},
-    utils::ssid_to_hex,
+    store::{NetworkId, NetworkProfile, NetworkSummary, SecurityKind, WifiCredentials},
     wireless::{
         WifiBackend,
-        agent::AgentState,
-        common::{NetworkFlags, get_prop_from_proxy},
+        agent::{AgentPassword, PasswordGuard},
+        common::{NetworkFlags, get_prop_from_proxy, merge_summary, proxy},
     },
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const IWD_SERVICE: &str = "net.connman.iwd";
+const IWD_ROOT_PATH: &str = "/net/connman/iwd";
+const IWD_AGENT_PATH: &str = "/org/mannd/IwdAgent";
+const IWD_DEVICE_IFACE: &str = "net.connman.iwd.Device";
+const IWD_STATION_IFACE: &str = "net.connman.iwd.Station";
+const IWD_NETWORK_IFACE: &str = "net.connman.iwd.Network";
+const IWD_KNOWN_IFACE: &str = "net.connman.iwd.KnownNetwork";
+const IWD_AGENT_MGR_IFACE: &str = "net.connman.iwd.AgentManager";
+const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 
 #[derive(Debug)]
 pub struct Iwd {
-    /// device path
     path: OwnedObjectPath,
-    service: String,
-    /// System connection
     conn: Connection,
-    agent_state: Arc<RwLock<AgentState>>,
+    password: AgentPassword,
 }
 
 impl WifiBackend for Iwd {
     #[instrument(err, skip(self))]
     async fn scan_networks(&self) -> Result<Option<SignalStream<'static>>, ManndError> {
-        let props_proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            self.path.clone(),
-            "org.freedesktop.DBus.Properties",
-        )
-        .await?;
+        let props_proxy = proxy(&self.conn, IWD_SERVICE, self.path.as_ref(), PROPS_IFACE).await?;
         // Subscribe before triggering the scan so a fast completion signal isn't missed.
         let stream = props_proxy.receive_signal("PropertiesChanged").await?;
 
-        let station = self.get_interface_proxy("Station").await?;
+        let station = proxy(
+            &self.conn,
+            IWD_SERVICE,
+            self.path.as_ref(),
+            IWD_STATION_IFACE,
+        )
+        .await?;
         if get_prop_from_proxy::<bool>(&station, "Scanning").await? {
             return Ok(Some(stream));
         }
@@ -67,50 +68,79 @@ impl WifiBackend for Iwd {
         }
     }
 
-    #[instrument(err, skip(self, _saved))]
+    #[instrument(err, skip(self, _saved, _show_hidden))]
     async fn get_networks(
         &self,
         _saved: &[NetworkProfile],
         _show_hidden: bool,
     ) -> Result<Vec<NetworkSummary>, ManndError> {
-        let station = self.get_interface_proxy("Station").await?;
+        let station = proxy(
+            &self.conn,
+            IWD_SERVICE,
+            self.path.as_ref(),
+            IWD_STATION_IFACE,
+        )
+        .await?;
         let nearby_raw: Vec<(OwnedObjectPath, i16)> =
             station.call("GetOrderedNetworks", &()).await?;
 
-        let mut by_id: HashMap<NetworkId, NetworkSummary> = HashMap::default();
-        for (path, signal_dbm) in nearby_raw {
-            let info = self.get_ap_info(path, Some(signal_dbm)).await?;
-            Self::merge_summary(&mut by_id, info);
-        }
+        let objects = ObjectManagerProxy::new(&self.conn, IWD_SERVICE, "/")
+            .await?
+            .get_managed_objects()
+            .await?;
 
-        // Known networks are listed even when they are out of range.
-        let obj_proxy = ObjectManagerProxy::new(&self.conn, self.service.clone(), "/").await?;
-        for (_path, interfaces) in obj_proxy.get_managed_objects().await? {
-            let Some(props) = interfaces.get("net.connman.iwd.KnownNetwork") else {
+        let mut by_id: HashMap<NetworkId, NetworkSummary> = HashMap::default();
+        for (path, signal_centi_dbm) in nearby_raw {
+            let Some(props) = objects
+                .get(&path)
+                .and_then(|ifaces| ifaces.get(IWD_NETWORK_IFACE))
+            else {
                 continue;
             };
-
-            let ssid = props
-                .get("Name")
-                .and_then(|v| v.downcast_ref::<&str>().ok())
-                .map(std::string::ToString::to_string)
-                .unwrap_or_default();
-
-            let sec_str = props
-                .get("Type")
-                .and_then(|v| v.downcast_ref::<&str>().ok())
-                .map(std::string::ToString::to_string)
-                .unwrap_or_default();
-
-            if ssid.is_empty() {
+            let Some(ssid) = prop_str(props, "Name") else {
                 continue;
+            };
+            let sec_str = prop_str(props, "Type").unwrap_or_default();
+
+            let mut flags = NetworkFlags::NEARBY;
+            if props.contains_key("KnownNetwork") {
+                flags |= NetworkFlags::KNOWN;
+            }
+            if props
+                .get("Connected")
+                .and_then(|v| v.downcast_ref::<bool>().ok())
+                .unwrap_or(false)
+            {
+                flags |= NetworkFlags::CONNECTED;
             }
 
-            let id = NetworkId::new(ssid, Self::iwd_type_to_security(&sec_str));
-            Self::merge_summary(
+            merge_summary(
                 &mut by_id,
                 NetworkSummary {
-                    id,
+                    id: NetworkId::new(ssid, Self::iwd_type_to_security(sec_str)),
+                    flags,
+                    // iwd reports signal strength in centi-dBm (100 * dBm).
+                    signal_dbm: Some(signal_centi_dbm / 100),
+                    seen_bssid: None,
+                    freq_mhz: None,
+                },
+            );
+        }
+
+        // Known networks stay listed even when out of range.
+        for interfaces in objects.values() {
+            let Some(props) = interfaces.get(IWD_KNOWN_IFACE) else {
+                continue;
+            };
+            let Some(ssid) = prop_str(props, "Name").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let sec_str = prop_str(props, "Type").unwrap_or_default();
+
+            merge_summary(
+                &mut by_id,
+                NetworkSummary {
+                    id: NetworkId::new(ssid, Self::iwd_type_to_security(sec_str)),
                     flags: NetworkFlags::KNOWN,
                     signal_dbm: None,
                     seen_bssid: None,
@@ -126,12 +156,11 @@ impl WifiBackend for Iwd {
     async fn connect_network(&self, profile: &NetworkProfile) -> Result<(), ManndError> {
         let password = match &profile.credentials {
             WifiCredentials::Passphrase(secret) | WifiCredentials::PskHex(secret) => {
-                Some(secret.expose().to_string())
+                Some(secret.expose())
             }
             WifiCredentials::None => None,
         };
-
-        self.connect_by_id(&profile.id, password.as_deref()).await
+        self.connect_by_id(&profile.id, password).await
     }
 
     #[instrument(err, skip_all)]
@@ -145,94 +174,64 @@ impl WifiBackend for Iwd {
 
     #[instrument(err, skip(self))]
     async fn disconnect(&self) -> Result<(), ManndError> {
-        let proxy = self.get_interface_proxy("Station").await?;
-        let resp: Result<(), zbus::Error> = proxy.call("Disconnect", &()).await;
-        info!("Calling the disconnect function");
-        match resp {
-            Ok(()) => {
-                info!("Disconnected from network");
-                Ok(())
-            }
-            Err(err) => {
-                tracing::error!("Could not disconnect. {err}");
-                Err(ManndError::OperationFailed("Disconnect".to_string()))
-            }
-        }
+        let station = proxy(
+            &self.conn,
+            IWD_SERVICE,
+            self.path.as_ref(),
+            IWD_STATION_IFACE,
+        )
+        .await?;
+        station
+            .call::<_, _, ()>("Disconnect", &())
+            .await
+            .map_err(|err| {
+                tracing::error!("Could not disconnect: {err}");
+                ManndError::OperationFailed("Disconnect".to_string())
+            })
     }
 
     #[instrument(err, skip_all)]
     async fn forget_network(&self, id: &NetworkId) -> Result<(), ManndError> {
-        let known_path = self.find_known_network_path(id).await?;
-        let proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            known_path,
-            "net.connman.iwd.KnownNetwork",
-        )
-        .await?;
-
-        let res: Result<(), zbus::Error> = proxy.call("Forget", &()).await;
-        match res {
-            Ok(()) => {
-                info!("Successfully forgot: {}", id.ssid);
-                Ok(())
-            }
-            Err(e) => {
-                tracing::error!("Error occurred while trying to forget network: {e}");
-                Err(ManndError::OperationFailed("Remove network".to_string()))
-            }
-        }
+        let known_path = self.find_object_path(IWD_KNOWN_IFACE, id).await?;
+        let known = proxy(&self.conn, IWD_SERVICE, known_path, IWD_KNOWN_IFACE).await?;
+        known.call::<_, _, ()>("Forget", &()).await.map_err(|e| {
+            tracing::error!("Error occurred while trying to forget network: {e}");
+            ManndError::OperationFailed("Remove network".to_string())
+        })?;
+        info!("Successfully forgot: {}", id.ssid);
+        Ok(())
     }
 }
 
 impl Iwd {
-    #[instrument(err, skip(conn, agent_state))]
-    pub async fn new(
-        conn: Connection,
-        agent_state: Arc<RwLock<AgentState>>,
-    ) -> Result<Self, ManndError> {
-        let service = "net.connman.iwd".to_string();
+    #[instrument(err, skip(conn, password))]
+    pub async fn new(conn: Connection, password: AgentPassword) -> Result<Self, ManndError> {
+        let path = Self::get_first_device(&conn).await?;
+        Ok(Self {
+            path,
+            conn,
+            password,
+        })
+    }
 
-        match Self::get_first_device(&conn, &service).await {
-            Ok(path) => Ok(Self {
-                path,
-                service,
-                conn,
-                agent_state,
-            }),
-            Err(e) => Err(e),
-        }
+    #[instrument(err, skip(self))]
+    pub async fn register_agent(&self) -> Result<(), ManndError> {
+        self.set_agent_registration("RegisterAgent").await
     }
 
     #[instrument(err, skip(self))]
     pub async fn unregister_agent(&self) -> Result<(), ManndError> {
-        let proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            "/net/connman/iwd",
-            "net.connman.iwd.AgentManager",
-        )
-        .await?;
-
-        let agent_path = "/org/mannd/IwdAgent";
-        let agent_objpath = OwnedObjectPath::try_from(agent_path)?;
-
-        let resp: Result<(), zbus::Error> = proxy.call("UnregisterAgent", &(agent_objpath)).await;
-        match resp {
-            Ok(()) => {
-                info!("Sucessfully unregisted agent");
-                Ok(())
-            }
-            Err(e) => {
-                tracing::error!("Error unregistering agent: {e}");
-                Err(ManndError::OperationFailed(e.to_string()))
-            }
-        }
+        self.set_agent_registration("UnregisterAgent").await
     }
-}
 
-// Helper methods
-impl Iwd {
+    async fn set_agent_registration(&self, method: &str) -> Result<(), ManndError> {
+        let mgr = proxy(&self.conn, IWD_SERVICE, IWD_ROOT_PATH, IWD_AGENT_MGR_IFACE).await?;
+        let agent_path = ObjectPath::from_static_str(IWD_AGENT_PATH)?;
+        mgr.call::<_, _, ()>(method, &(agent_path,))
+            .await
+            .map_err(|e| ManndError::OperationFailed(e.to_string()))
+    }
+
     async fn connect_by_id(
         &self,
         id: &NetworkId,
@@ -241,35 +240,17 @@ impl Iwd {
         if !id.security.is_supported() {
             return Err(ManndError::UnsupportedSecurity(id.security));
         }
-
-        {
-            let mut writer = self.agent_state.write().await;
-            writer.password = password.map(Secret::new);
-        }
-
-        let res = self.connect_by_id_inner(id).await;
-        self.agent_state.write().await.password = None;
-        res
+        let _guard = PasswordGuard::set(&self.password, password);
+        self.connect_by_id_inner(id).await
     }
 
     async fn connect_by_id_inner(&self, id: &NetworkId) -> Result<(), ManndError> {
-        let props_proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            self.path.clone(),
-            "org.freedesktop.DBus.Properties",
-        )
-        .await?;
+        let props_proxy = proxy(&self.conn, IWD_SERVICE, self.path.as_ref(), PROPS_IFACE).await?;
         // Subscribe before calling Connect so fast state changes aren't missed.
         let mut signal = props_proxy.receive_signal("PropertiesChanged").await?;
 
-        let net_proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            self.network_path(id)?,
-            "net.connman.iwd.Network",
-        )
-        .await?;
+        let net_path = self.find_object_path(IWD_NETWORK_IFACE, id).await?;
+        let net_proxy = proxy(&self.conn, IWD_SERVICE, net_path, IWD_NETWORK_IFACE).await?;
 
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         match timeout(CONNECT_TIMEOUT, net_proxy.call::<_, _, ()>("Connect", &())).await {
@@ -299,12 +280,10 @@ impl Iwd {
                 else {
                     continue;
                 };
-                if iface != "net.connman.iwd.Station" {
+                if iface != IWD_STATION_IFACE {
                     continue;
                 }
-                if let Some(val) = changed_properties.get("State")
-                    && let Ok(state) = val.downcast_ref::<&str>()
-                {
+                if let Some(state) = prop_str(&changed_properties, "State") {
                     match state {
                         "connecting" | "roaming" => saw_connecting = true,
                         "connected" => {
@@ -361,79 +340,10 @@ impl Iwd {
         ManndError::ConnectionFailed(reason)
     }
 
-    #[instrument(err, skip(self))]
-    async fn get_ap_info(
-        &self,
-        path: OwnedObjectPath,
-        signal_dbm: Option<i16>,
-    ) -> Result<NetworkSummary, ManndError> {
-        let proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            path,
-            "net.connman.iwd.Network",
-        )
-        .await?;
-
-        let ssid = get_prop_from_proxy::<String>(&proxy, "Name").await?;
-        let sec_str = get_prop_from_proxy::<String>(&proxy, "Type").await?;
-        let mut flags = NetworkFlags::NEARBY;
-        if get_prop_from_proxy::<OwnedObjectPath>(&proxy, "KnownNetwork")
-            .await
-            .is_ok()
-        {
-            flags |= NetworkFlags::KNOWN;
-        }
-        if get_prop_from_proxy::<bool>(&proxy, "Connected")
-            .await
-            .unwrap_or(false)
-        {
-            flags |= NetworkFlags::CONNECTED;
-        }
-
-        Ok(NetworkSummary {
-            id: NetworkId::new(ssid, Self::iwd_type_to_security(&sec_str)),
-            flags,
-            signal_dbm,
-            seen_bssid: None,
-            freq_mhz: None,
-        })
-    }
-
-    /// Merges `info` into `by_id`, preferring a connected entry then the strongest signal.
-    fn merge_summary(by_id: &mut HashMap<NetworkId, NetworkSummary>, info: NetworkSummary) {
-        match by_id.entry(info.id.clone()) {
-            std::collections::hash_map::Entry::Occupied(mut occupied) => {
-                let current = occupied.get_mut();
-                if current.flags.contains(NetworkFlags::CONNECTED)
-                    && !info.flags.contains(NetworkFlags::CONNECTED)
-                {
-                    current.flags |= info.flags;
-                    return;
-                }
-                let stronger =
-                    info.signal_dbm.unwrap_or(i16::MIN) > current.signal_dbm.unwrap_or(i16::MIN);
-                if info.flags.contains(NetworkFlags::CONNECTED) || stronger {
-                    let flags = current.flags | info.flags;
-                    *current = NetworkSummary { flags, ..info };
-                } else {
-                    current.flags |= info.flags;
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(vacant) => {
-                vacant.insert(info);
-            }
-        }
-    }
-
-    /// Returns the first iwd Device object path found, or an error if none exists.
-    async fn get_first_device(
-        conn: &Connection,
-        service: &str,
-    ) -> Result<OwnedObjectPath, ManndError> {
-        let proxy = ObjectManagerProxy::new(conn, service, "/").await?;
-        for (path, interface) in proxy.get_managed_objects().await? {
-            if interface.contains_key("net.connman.iwd.Device") {
+    async fn get_first_device(conn: &Connection) -> Result<OwnedObjectPath, ManndError> {
+        let obj_mgr = ObjectManagerProxy::new(conn, IWD_SERVICE, "/").await?;
+        for (path, interfaces) in obj_mgr.get_managed_objects().await? {
+            if interfaces.contains_key(IWD_DEVICE_IFACE) {
                 return Ok(path);
             }
         }
@@ -442,83 +352,37 @@ impl Iwd {
         ))
     }
 
-    #[instrument(err, skip(self))]
-    pub async fn register_agent(&self) -> Result<(), ManndError> {
-        let proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            "/net/connman/iwd",
-            "net.connman.iwd.AgentManager",
-        )
-        .await?;
+    async fn find_object_path(
+        &self,
+        iface: &str,
+        id: &NetworkId,
+    ) -> Result<OwnedObjectPath, ManndError> {
+        let expected_type = Self::iwd_security_type(id.security)?;
+        let objects = ObjectManagerProxy::new(&self.conn, IWD_SERVICE, "/")
+            .await?
+            .get_managed_objects()
+            .await?;
 
-        let agent_path = ObjectPath::from_static_str("/org/mannd/IwdAgent")?;
-        let resp: Result<(), zbus::Error> = proxy.call("RegisterAgent", &(agent_path)).await;
-        match resp {
-            Ok(()) => {
-                info!("Agent registration call successful.");
-                Ok(())
-            }
-            Err(e) => {
-                tracing::error!("Error registering agent: {e}");
-                Err(ManndError::OperationFailed(e.to_string()))
-            }
-        }
-    }
-
-    #[instrument(err, skip(self))]
-    pub async fn get_modes(&self) -> Result<Vec<String>, ManndError> {
-        let proxy = Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            self.path.clone(),
-            "net.connman.iwd.Adapter",
-        )
-        .await?;
-
-        let modes = get_prop_from_proxy::<Vec<String>>(&proxy, "SupportedModes").await?;
-        Ok(modes)
-    }
-
-    #[instrument(err, skip(self))]
-    async fn get_interface_proxy(&self, interface: &'static str) -> Result<Proxy<'_>, ManndError> {
-        Ok(Proxy::new(
-            &self.conn,
-            self.service.clone(),
-            self.path.clone(),
-            format!("net.connman.iwd.{interface}"),
-        )
-        .await?)
-    }
-
-    async fn find_known_network_path(&self, id: &NetworkId) -> Result<OwnedObjectPath, ManndError> {
-        let obj_proxy = ObjectManagerProxy::new(&self.conn, self.service.clone(), "/").await?;
-        for (path, interfaces) in obj_proxy.get_managed_objects().await? {
-            let Some(props) = interfaces.get("net.connman.iwd.KnownNetwork") else {
+        for (path, interfaces) in objects {
+            let Some(props) = interfaces.get(iface) else {
                 continue;
             };
-            let ssid = props
-                .get("Name")
-                .and_then(|v| v.downcast_ref::<&str>().ok())
-                .unwrap_or_default();
-            let sec_str = props
-                .get("Type")
-                .and_then(|v| v.downcast_ref::<&str>().ok())
-                .unwrap_or_default();
-            if ssid == id.ssid && Self::iwd_type_to_security(sec_str) == id.security {
+            if iface == IWD_NETWORK_IFACE {
+                let same_device = props
+                    .get("Device")
+                    .and_then(|v| v.downcast_ref::<ObjectPath<'_>>().ok())
+                    .is_some_and(|dev| dev == self.path.as_ref());
+                if !same_device {
+                    continue;
+                }
+            }
+            if prop_str(props, "Name") == Some(id.ssid.as_str())
+                && prop_str(props, "Type") == Some(expected_type)
+            {
                 return Ok(path);
             }
         }
         Err(ManndError::NetworkNotFound)
-    }
-
-    fn network_path(&self, id: &NetworkId) -> Result<String, ManndError> {
-        Ok(format!(
-            "{}/{}_{}",
-            self.path,
-            ssid_to_hex(&id.ssid),
-            Self::iwd_security_type(id.security)?
-        ))
     }
 
     const fn iwd_security_type(security: SecurityKind) -> Result<&'static str, ManndError> {
@@ -541,6 +405,10 @@ impl Iwd {
     }
 }
 
+fn prop_str<'a>(props: &'a HashMap<String, OwnedVariant>, key: &str) -> Option<&'a str> {
+    props.get(key).and_then(|v| v.downcast_ref::<&str>().ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -558,7 +426,12 @@ mod tests {
         );
 
         assert_eq!(Iwd::iwd_security_type(SecurityKind::Open).unwrap(), "open");
+        assert_eq!(Iwd::iwd_security_type(SecurityKind::Owe).unwrap(), "open");
         assert_eq!(Iwd::iwd_security_type(SecurityKind::Wpa2).unwrap(), "psk");
+        assert_eq!(
+            Iwd::iwd_security_type(SecurityKind::Wpa3Sae).unwrap(),
+            "psk"
+        );
         assert!(matches!(
             Iwd::iwd_security_type(SecurityKind::Enterprise),
             Err(ManndError::UnsupportedSecurity(SecurityKind::Enterprise))
@@ -579,57 +452,5 @@ mod tests {
 
         let other = Iwd::map_iwd_error_name("net.connman.iwd.NotConnected", Some("no link"));
         assert!(matches!(other, ManndError::ConnectionFailed(ref s) if s.contains("no link")));
-    }
-
-    fn summary(
-        ssid: &str,
-        security: SecurityKind,
-        flags: NetworkFlags,
-        signal: Option<i16>,
-    ) -> NetworkSummary {
-        NetworkSummary {
-            id: NetworkId::new(ssid, security),
-            flags,
-            signal_dbm: signal,
-            seen_bssid: None,
-            freq_mhz: None,
-        }
-    }
-
-    #[test]
-    fn merge_keeps_distinct_security_modes_and_prefers_connected_then_signal() {
-        let mut by_id: HashMap<NetworkId, NetworkSummary> = HashMap::default();
-        Iwd::merge_summary(
-            &mut by_id,
-            summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-70)),
-        );
-        Iwd::merge_summary(
-            &mut by_id,
-            summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-40)),
-        );
-        Iwd::merge_summary(
-            &mut by_id,
-            summary("home", SecurityKind::Open, NetworkFlags::NEARBY, Some(-90)),
-        );
-        assert_eq!(by_id.len(), 2);
-
-        let wpa2 = &by_id[&NetworkId::new("home", SecurityKind::Wpa2)];
-        assert_eq!(wpa2.signal_dbm, Some(-40));
-
-        // A weaker signal that is known replaces the stronger one.
-        Iwd::merge_summary(
-            &mut by_id,
-            summary("home", SecurityKind::Wpa2, NetworkFlags::KNOWN, None),
-        );
-        Iwd::merge_summary(
-            &mut by_id,
-            summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-20)),
-        );
-        let wpa2 = &by_id[&NetworkId::new("home", SecurityKind::Wpa2)];
-        assert!(
-            wpa2.flags
-                .contains(NetworkFlags::KNOWN | NetworkFlags::NEARBY)
-        );
-        assert_eq!(wpa2.signal_dbm, Some(-20));
     }
 }
