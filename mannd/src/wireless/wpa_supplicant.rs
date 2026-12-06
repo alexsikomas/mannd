@@ -69,11 +69,12 @@ impl WifiBackend for WpaSupplicant {
 
     #[instrument(err, skip(self))]
     async fn get_networks(&self) -> Result<Vec<NetworkSummary>, ManndError> {
-        let saved_profiles = with_state(|state| state.app.saved_networks.clone()).unwrap_or_default();
+        let saved_profiles =
+            with_state(|state| state.app.saved_networks.clone()).unwrap_or_default();
         let known_ids = self.known_identities(&saved_profiles).await;
         let connected = self.connected_identity(&saved_profiles).await;
-        let show_hidden = with_state(|state| state.wifi_config.ui.show_hidden_networks)
-            .unwrap_or(false);
+        let show_hidden =
+            with_state(|state| state.wifi_config.ui.show_hidden_networks).unwrap_or(false);
 
         let mut by_id: HashMap<NetworkId, (NetworkSummary, u16)> = HashMap::default();
         for bss in self
@@ -83,8 +84,7 @@ impl WifiBackend for WpaSupplicant {
             let (mut info, freq) = self.get_bss_info(bss).await?;
 
             if !show_hidden
-                && (info.id.ssid.is_empty()
-                    || info.id.ssid.as_bytes().iter().all(|&v| v == 0))
+                && (info.id.ssid.is_empty() || info.id.ssid.as_bytes().iter().all(|&v| v == 0))
             {
                 continue;
             }
@@ -92,9 +92,7 @@ impl WifiBackend for WpaSupplicant {
             let is_connected = connected
                 .as_ref()
                 .is_some_and(|conn| conn.bssid.is_some() && conn.bssid == info.seen_bssid);
-            if is_connected
-                && let Some(conn) = &connected
-            {
+            if is_connected && let Some(conn) = &connected {
                 info.id = conn.id.clone();
             }
 
@@ -492,9 +490,7 @@ impl WpaSupplicant {
         get_prop_from_proxy::<HashMap<String, OwnedVariant>>(&proxy, "Properties").await
     }
 
-    fn identity_from_properties(
-        properties: &HashMap<String, OwnedVariant>,
-    ) -> Option<NetworkId> {
+    fn identity_from_properties(properties: &HashMap<String, OwnedVariant>) -> Option<NetworkId> {
         let ssid = properties
             .get("ssid")
             .and_then(|v| <&str>::try_from(v).ok())
@@ -530,7 +526,10 @@ impl WpaSupplicant {
     async fn known_identities(&self, saved: &[NetworkProfile]) -> HashSet<NetworkId> {
         let mut ids: HashSet<NetworkId> = saved.iter().map(|p| p.id.clone()).collect();
 
-        let paths = match self.get_interface_prop::<Vec<OwnedObjectPath>>("Networks").await {
+        let paths = match self
+            .get_interface_prop::<Vec<OwnedObjectPath>>("Networks")
+            .await
+        {
             Ok(paths) => paths,
             Err(e) => {
                 tracing::warn!("Could not read supplicant networks: {e}");
@@ -575,7 +574,9 @@ impl WpaSupplicant {
             .get_interface_prop::<OwnedObjectPath>("CurrentBSS")
             .await
         {
-            Ok(bss_path) if bss_path != OwnedObjectPath::from(ObjectPath::from_str_unchecked("/")) => {
+            Ok(bss_path)
+                if bss_path != OwnedObjectPath::from(ObjectPath::from_str_unchecked("/")) =>
+            {
                 let proxy = Proxy::new(
                     &self.conn,
                     self.service.clone(),
@@ -606,7 +607,8 @@ impl WpaSupplicant {
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
                 let (current, current_freq) = occupied.get_mut();
                 let connected = info.flags.contains(NetworkFlags::CONNECTED);
-                if connected || (!current.flags.contains(NetworkFlags::CONNECTED) && freq > *current_freq)
+                if connected
+                    || (!current.flags.contains(NetworkFlags::CONNECTED) && freq > *current_freq)
                 {
                     let flags = current.flags | info.flags;
                     *current = NetworkSummary { flags, ..info };

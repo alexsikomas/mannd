@@ -100,7 +100,10 @@ fn key_str_to_event(key: &str) -> Result<KeyEvent, ManndError> {
             "BS" => KeyCode::Backspace,
             "Esc" => KeyCode::Esc,
             // catch F1..F12 keys
-            k if k.starts_with('F') && k.len() > 1 && k[1..].chars().all(|c| c.is_ascii_digit()) => {
+            k if k.starts_with('F')
+                && k.len() > 1
+                && k[1..].chars().all(|c| c.is_ascii_digit()) =>
+            {
                 let n: u8 = k[1..].parse().map_err(|_| ManndError::InputKey)?;
                 KeyCode::F(n)
             }

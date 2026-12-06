@@ -432,8 +432,8 @@ impl Iwd {
                     current.flags |= info.flags;
                     return;
                 }
-                let stronger = info.signal_dbm.unwrap_or(i16::MIN)
-                    > current.signal_dbm.unwrap_or(i16::MIN);
+                let stronger =
+                    info.signal_dbm.unwrap_or(i16::MIN) > current.signal_dbm.unwrap_or(i16::MIN);
                 if info.flags.contains(NetworkFlags::CONNECTED) || stronger {
                     let flags = current.flags | info.flags;
                     *current = NetworkSummary { flags, ..info };
@@ -602,7 +602,12 @@ mod tests {
         assert!(matches!(other, ManndError::ConnectionFailed(ref s) if s.contains("no link")));
     }
 
-    fn summary(ssid: &str, security: SecurityKind, flags: NetworkFlags, signal: Option<i16>) -> NetworkSummary {
+    fn summary(
+        ssid: &str,
+        security: SecurityKind,
+        flags: NetworkFlags,
+        signal: Option<i16>,
+    ) -> NetworkSummary {
         NetworkSummary {
             id: NetworkId::new(ssid, security),
             flags,
@@ -615,9 +620,18 @@ mod tests {
     #[test]
     fn merge_keeps_distinct_security_modes_and_prefers_connected_then_signal() {
         let mut by_id: HashMap<NetworkId, NetworkSummary> = HashMap::default();
-        Iwd::merge_summary(&mut by_id, summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-70)));
-        Iwd::merge_summary(&mut by_id, summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-40)));
-        Iwd::merge_summary(&mut by_id, summary("home", SecurityKind::Open, NetworkFlags::NEARBY, Some(-90)));
+        Iwd::merge_summary(
+            &mut by_id,
+            summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-70)),
+        );
+        Iwd::merge_summary(
+            &mut by_id,
+            summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-40)),
+        );
+        Iwd::merge_summary(
+            &mut by_id,
+            summary("home", SecurityKind::Open, NetworkFlags::NEARBY, Some(-90)),
+        );
         assert_eq!(by_id.len(), 2);
 
         let wpa2 = &by_id[&NetworkId::new("home", SecurityKind::Wpa2)];
@@ -633,7 +647,10 @@ mod tests {
             summary("home", SecurityKind::Wpa2, NetworkFlags::NEARBY, Some(-20)),
         );
         let wpa2 = &by_id[&NetworkId::new("home", SecurityKind::Wpa2)];
-        assert!(wpa2.flags.contains(NetworkFlags::KNOWN | NetworkFlags::NEARBY));
+        assert!(
+            wpa2.flags
+                .contains(NetworkFlags::KNOWN | NetworkFlags::NEARBY)
+        );
         assert_eq!(wpa2.signal_dbm, Some(-20));
     }
 }

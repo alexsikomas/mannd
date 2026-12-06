@@ -208,16 +208,17 @@ fn handle_success(
                 net.flags.remove(NetworkFlags::CONNECTED);
             }
             // A profile may pin a BSSID that the scanned row does not carry.
-            let found = state
-                .net_ctx
-                .networks
-                .iter()
-                .position(|net| net.id == id)
-                .or_else(|| {
-                    state.net_ctx.networks.iter().position(|net| {
-                        net.id.ssid == id.ssid && net.id.security == id.security
-                    })
-                });
+            let found =
+                state
+                    .net_ctx
+                    .networks
+                    .iter()
+                    .position(|net| net.id == id)
+                    .or_else(|| {
+                        state.net_ctx.networks.iter().position(|net| {
+                            net.id.ssid == id.ssid && net.id.security == id.security
+                        })
+                    });
             if let Some(found) = found {
                 let mut net = state.net_ctx.networks.remove(found);
                 net.flags |= NetworkFlags::CONNECTED | NetworkFlags::KNOWN;

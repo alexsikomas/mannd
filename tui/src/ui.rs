@@ -115,7 +115,10 @@ impl UiContext {
                 frame.render_widget(MainMenu::new(list), inner_area);
             }
             View::Wifi(connection_state) => {
-                frame.render_widget(Connection::new(&net_ctx.networks, connection_state), inner_area);
+                frame.render_widget(
+                    Connection::new(&net_ctx.networks, connection_state),
+                    inner_area,
+                );
             }
             View::Vpn(vpn_state) => {
                 let vpn_areas = VpnMenu::build_layout_no_render(inner_area);
@@ -147,10 +150,8 @@ impl UiContext {
                 }
                 PromptState::WpaInterface(wpa_prompt) => {
                     if let Some(wpa_ifaces) = &net_ctx.wpa_interfaces {
-                        frame.render_widget(
-                            WpaInterfaceUi::new(wpa_prompt, wpa_ifaces),
-                            inner_area,
-                        );
+                        frame
+                            .render_widget(WpaInterfaceUi::new(wpa_prompt, wpa_ifaces), inner_area);
                     }
                 }
                 PromptState::PskConnect(psk_prompt) => {
@@ -221,7 +222,6 @@ impl ThemeRgb {
         let mut new_col = [0u8; 3];
 
         for (i, c) in col.iter().enumerate() {
-            
             let res: u8 = if percent > 0.0 {
                 (f32::from(*c) + (255.0 - f32::from(*c)) * percent).round() as u8
             } else {

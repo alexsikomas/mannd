@@ -219,7 +219,8 @@ impl PskConnectionPrompt {
         match security {
             SecurityKind::Open | SecurityKind::Owe => WifiCredentials::None,
             SecurityKind::Wpa2
-                if password.len() == 64 && password.as_bytes().iter().all(u8::is_ascii_hexdigit) =>
+                if password.len() == 64
+                    && password.as_bytes().iter().all(u8::is_ascii_hexdigit) =>
             {
                 WifiCredentials::PskHex(Secret::new(password))
             }
